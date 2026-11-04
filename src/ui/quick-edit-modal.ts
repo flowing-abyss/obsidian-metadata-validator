@@ -2,6 +2,7 @@ import { App, Modal } from "obsidian";
 import type { TFile } from "obsidian";
 import type { ManifestField } from "../types";
 import { descriptionText } from "../utils/descriptions";
+import { createDateInput } from "./date-input";
 
 /**
  * Compact single-field editor opened when clicking a type icon in the properties panel.
@@ -13,6 +14,8 @@ export class QuickEditModal extends Modal {
   private readonly fieldKey: string;
   private readonly fieldDef: ManifestField;
   private currentValue: unknown;
+  private editorOpen = false;
+  private cancelFocus: (() => void) | null = null;
 
   constructor(
     app: App,
@@ -30,6 +33,8 @@ export class QuickEditModal extends Modal {
   }
 
   onOpen(): void {
+    this.cancelFocus?.();
+    this.editorOpen = true;
     const { contentEl } = this;
     contentEl.empty();
     contentEl.createEl("p", {
@@ -42,10 +47,14 @@ export class QuickEditModal extends Modal {
   }
 
   onClose(): void {
+    this.editorOpen = false;
+    this.cancelFocus?.();
+    this.cancelFocus = null;
     this.contentEl.empty();
   }
 
   private save(value: unknown): void {
+    if (!this.editorOpen) return;
     void this.app.fileManager.processFrontMatter(this.file, (fm: Record<string, unknown>) => {
       if (value === null || value === undefined) {
         delete fm[this.fieldKey];
@@ -53,6 +62,40 @@ export class QuickEditModal extends Modal {
         fm[this.fieldKey] = value;
       }
     });
+  }
+
+  private focusInput(input: HTMLInputElement, action: "focus" | "select" | "date"): void {
+    const win = input.ownerDocument.defaultView;
+    if (!win) return;
+    this.cancelFocus?.();
+    let pending = true;
+    const timer = win.setTimeout(() => {
+      if (!pending) return;
+      pending = false;
+      this.cancelFocus = null;
+      if (!this.editorOpen || !input.isConnected) return;
+      input.focus();
+      if (action === "select") input.select();
+      if (action === "date" && win.navigator.userActivation?.isActive) {
+        try {
+          input.showPicker?.();
+        } catch (error) {
+          // Another handler can consume activation after the check above.
+          if (
+            typeof error !== "object" ||
+            error === null ||
+            !("name" in error) ||
+            error.name !== "NotAllowedError"
+          ) {
+            throw error;
+          }
+        }
+      }
+    }, 0);
+    this.cancelFocus = () => {
+      pending = false;
+      win.clearTimeout(timer);
+    };
   }
 
   private renderInput(container: HTMLElement): void {
@@ -87,24 +130,25 @@ export class QuickEditModal extends Modal {
           this.save(isNaN(n) ? null : n);
           this.close();
         });
-        window.setTimeout(() => input.focus(), 0);
+        this.focusInput(input, "focus");
         break;
       }
 
       case "date": {
-        const input = container.createEl("input", { type: "date", cls: "mv-qe-input" });
-        if (typeof this.currentValue === "string") input.value = this.currentValue;
-        input.addEventListener("change", () => {
-          this.save(input.value || null);
-          this.close();
-        });
+        const input = createDateInput(
+          container,
+          this.currentValue,
+          this.fieldDef.format,
+          (value) => {
+            this.save(value);
+            this.close();
+          }
+        );
+        input.addClass("mv-qe-input");
         input.addEventListener("keydown", (e) => {
           if (e.key === "Escape") this.close();
         });
-        window.setTimeout(() => {
-          input.focus();
-          input.showPicker?.();
-        }, 0);
+        this.focusInput(input, "date");
         break;
       }
 
@@ -127,10 +171,7 @@ export class QuickEditModal extends Modal {
           this.save(input.value.trim() || null);
           this.close();
         });
-        window.setTimeout(() => {
-          input.focus();
-          input.select();
-        }, 0);
+        this.focusInput(input, "select");
         break;
       }
 

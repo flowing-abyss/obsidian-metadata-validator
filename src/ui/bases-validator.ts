@@ -6,13 +6,15 @@
  * (filePath → { fmHash, results }) avoids redundant validation calls.
  * Tooltip on mouseenter reuses showValidatorTooltip from validator-tooltip.ts.
  */
-import { type App, type EventRef, TFile } from "obsidian";
+import { type App, Component, TFile } from "obsidian";
 import type { SchemaResolver } from "../schema/resolver";
 import type { PluginSettings } from "../settings";
 import type { ValidationResult } from "../types";
 import type { ValidationEngine } from "../validation/engine";
 import { sanitizeFrontmatter } from "../validation/frontmatter";
+import { resolveBasesFilePath } from "./bases-file";
 import type { showValidatorTooltip as showValidatorTooltipType } from "./validator-tooltip";
+import { watchWorkspaceDocuments } from "./workspace-documents";
 
 interface CachedResult {
   fmHash: string;
@@ -20,7 +22,8 @@ interface CachedResult {
 }
 
 export class BasesValidator {
-  private observer: MutationObserver | null = null;
+  private component: Component | null = null;
+  private documents: ReadonlySet<Document> = new Set();
   private readonly app: App;
   private readonly resolver: SchemaResolver;
   private readonly engine: ValidationEngine;
@@ -30,7 +33,7 @@ export class BasesValidator {
   private pendingFullDecorate = false;
   private readonly pendingFilePaths = new Set<string>();
   private readonly pendingRows = new Set<HTMLElement>();
-  private cacheRef: EventRef | null = null;
+  private readonly tooltipDisposers = new Map<Document, () => void>();
 
   /**
    * Tracks the most recent mouseenter/mouseleave listeners per cell so they
@@ -38,7 +41,7 @@ export class BasesValidator {
    */
   private readonly tooltipListeners = new WeakMap<
     HTMLElement,
-    { enter: EventListener; leave: EventListener }
+    { enter: EventListener; leave: EventListener; cleanup: () => void }
   >();
 
   constructor(
@@ -54,7 +57,24 @@ export class BasesValidator {
   }
 
   attach(): void {
-    this.observer = new MutationObserver((mutations) => {
+    if (this.component) return;
+    const component = new Component();
+    this.component = component;
+    component.load();
+    this.documents = watchWorkspaceDocuments(component, this.app.workspace, (doc, scope) => {
+      this.observeDocument(doc, scope);
+      this.scheduleFullDecorate();
+    });
+    component.registerEvent(
+      this.app.metadataCache.on("changed", (file: TFile) => {
+        this.resultCache.delete(file.path);
+        this.scheduleFile(file.path);
+      })
+    );
+  }
+
+  private observeDocument(doc: Document, scope: Component): void {
+    const observer = new MutationObserver((mutations) => {
       for (const m of mutations) {
         // Attribute changes on elements inside a bases-view catch virtual-scroll
         // row reuse (Bases changes data-href in-place rather than removing nodes).
@@ -88,33 +108,30 @@ export class BasesValidator {
         if (affectedRows.size > 0) this.scheduleRows(affectedRows);
       }
     });
-    this.observer.observe(activeDocument.body, {
+    observer.observe(doc.body, {
       childList: true,
       subtree: true,
       attributes: true,
       attributeFilter: ["data-href", "data-property"],
     });
 
-    this.cacheRef = this.app.metadataCache.on("changed", (file: TFile) => {
-      this.resultCache.delete(file.path);
-      this.scheduleFile(file.path);
+    scope.register(() => {
+      observer.disconnect();
+      for (const row of this.pendingRows) {
+        if (row.ownerDocument === doc) this.pendingRows.delete(row);
+      }
+      this.clearDocument(doc);
     });
-
-    // Decorate immediately in case a Bases view is already visible
-    this.scheduleFullDecorate();
   }
 
   detach(): void {
-    this.observer?.disconnect();
-    this.observer = null;
+    const component = this.component;
+    this.component = null;
     if (this.debounceTimer) window.clearTimeout(this.debounceTimer);
     this.debounceTimer = null;
     this.resetPendingDecorations();
-    if (this.cacheRef) {
-      this.app.metadataCache.offref(this.cacheRef);
-      this.cacheRef = null;
-    }
-    this.clearAll();
+    component?.unload();
+    this.resultCache.clear();
   }
 
   /** Invalidate cached results for a specific file path. */
@@ -124,13 +141,16 @@ export class BasesValidator {
 
   /** Remove all indicator classes and tooltip listeners from the DOM. */
   clearAll(): void {
-    activeDocument
-      .querySelectorAll<HTMLElement>(".mv-bases-error, .mv-bases-warning")
-      .forEach((el) => {
-        this.removeTooltipListeners(el);
-        el.classList.remove("mv-bases-error", "mv-bases-warning");
-      });
-    activeDocument.getElementById("mv-validator-tooltip")?.remove();
+    for (const doc of this.documents) this.clearDocument(doc);
+  }
+
+  private clearDocument(doc: Document): void {
+    doc.querySelectorAll<HTMLElement>(".mv-bases-error, .mv-bases-warning").forEach((el) => {
+      this.removeTooltipListeners(el);
+      el.classList.remove("mv-bases-error", "mv-bases-warning");
+    });
+    this.tooltipDisposers.get(doc)?.();
+    this.tooltipDisposers.delete(doc);
   }
 
   private scheduleFullDecorate(): void {
@@ -153,11 +173,14 @@ export class BasesValidator {
   }
 
   private scheduleFlush(): void {
+    if (!this.component) return;
     if (this.debounceTimer) window.clearTimeout(this.debounceTimer);
     this.debounceTimer = window.setTimeout(() => void this.flushScheduledDecorations(), 50);
   }
 
   private async flushScheduledDecorations(): Promise<void> {
+    const component = this.component;
+    if (!component) return;
     this.debounceTimer = null;
     const fullDecorate = this.pendingFullDecorate;
     const filePaths = Array.from(this.pendingFilePaths);
@@ -171,12 +194,17 @@ export class BasesValidator {
 
     if (!this.settings.showBasesErrors) return;
     if (filePaths.length > 0) {
-      for (const row of activeDocument.querySelectorAll<HTMLElement>(".bases-view .bases-tr")) {
-        const filePath = this.resolveFilePath(row);
-        if (filePath && filePaths.includes(filePath)) rows.add(row);
+      for (const doc of this.documents) {
+        for (const row of doc.querySelectorAll<HTMLElement>(".bases-view .bases-tr")) {
+          const filePath = this.resolveFilePath(row);
+          if (filePath && filePaths.includes(filePath)) rows.add(row);
+        }
       }
     }
-    await this.decorateRows(Array.from(rows).filter((row) => row.isConnected));
+    await this.decorateRows(
+      Array.from(rows).filter((row) => row.isConnected),
+      component
+    );
   }
 
   private resetPendingDecorations(): void {
@@ -194,14 +222,22 @@ export class BasesValidator {
   }
 
   async decorateBases(): Promise<void> {
-    if (!this.settings.showBasesErrors) return;
+    const component = this.component;
+    if (!component || !this.settings.showBasesErrors) return;
 
-    const rows = Array.from(activeDocument.querySelectorAll<HTMLElement>(".bases-view .bases-tr"));
-    await this.decorateRows(rows);
+    const rows = Array.from(this.documents).flatMap((doc) =>
+      Array.from(doc.querySelectorAll<HTMLElement>(".bases-view .bases-tr"))
+    );
+    await this.decorateRows(rows, component);
   }
 
-  private async decorateRows(rows: HTMLElement[]): Promise<void> {
+  private isActive(component: Component, doc: Document): boolean {
+    return this.component === component && this.settings.showBasesErrors && this.documents.has(doc);
+  }
+
+  private async decorateRows(rows: HTMLElement[], component: Component): Promise<void> {
     for (const row of rows) {
+      if (!this.isActive(component, row.ownerDocument)) continue;
       // A virtualized cell may have been reused for a file/formula property. It
       // will not appear in the note-cell loop below, so clear only indicators
       // that are now attached to a non-note cell.
@@ -237,6 +273,9 @@ export class BasesValidator {
         results = cached.results;
       } else {
         results = await this.engine.validate(file, frontmatter, schema, { skipRules: true });
+        if (!this.isActive(component, row.ownerDocument)) continue;
+        const current = sanitizeFrontmatter(this.app.metadataCache.getFileCache(file)?.frontmatter);
+        if (JSON.stringify(current) !== fmHash) continue;
         this.resultCache.set(filePath, { fmHash, results });
       }
 
@@ -272,13 +311,11 @@ export class BasesValidator {
   }
 
   private resolveFilePath(row: HTMLElement): string | null {
-    const fileCell = row.querySelector<HTMLElement>(".bases-td[data-property='file.name']");
-    return fileCell?.querySelector<HTMLElement>("[data-href]")?.getAttribute("data-href") ?? null;
+    return resolveBasesFilePath(this.app, row);
   }
 
   private applyIndicator(cell: HTMLElement, results: ValidationResult[]): void {
-    const hadTooltipListeners = this.removeTooltipListeners(cell);
-    if (hadTooltipListeners) activeDocument.getElementById("mv-validator-tooltip")?.remove();
+    this.removeTooltipListeners(cell);
 
     const hasError = results.some((r) => r.severity === "error");
     const hasWarning = results.some((r) => r.severity === "warning");
@@ -290,25 +327,39 @@ export class BasesValidator {
     cell.classList.toggle("mv-bases-warning", showWarning);
 
     if (hasError || showWarning) {
+      const component = this.component;
+      if (!component) return;
+      const doc = cell.ownerDocument;
+      let hover = 0;
+      let dispose: (() => void) | null = null;
+      const cleanup = () => {
+        hover++;
+        dispose?.();
+        if (this.tooltipDisposers.get(doc) === dispose) this.tooltipDisposers.delete(doc);
+        dispose = null;
+      };
       const enter: EventListener = () => {
+        const currentHover = ++hover;
         void import("./validator-tooltip").then(
           (mod: { showValidatorTooltip: typeof showValidatorTooltipType }) => {
-            mod.showValidatorTooltip(cell, results);
+            if (hover !== currentHover || !cell.isConnected || !this.isActive(component, doc))
+              return;
+            dispose = mod.showValidatorTooltip(cell, results, this.app);
+            this.tooltipDisposers.set(doc, dispose);
           }
         );
       };
-      const leave: EventListener = () => {
-        activeDocument.getElementById("mv-validator-tooltip")?.remove();
-      };
+      const leave: EventListener = cleanup;
       cell.addEventListener("mouseenter", enter);
       cell.addEventListener("mouseleave", leave);
-      this.tooltipListeners.set(cell, { enter, leave });
+      this.tooltipListeners.set(cell, { enter, leave, cleanup });
     }
   }
 
   private removeTooltipListeners(el: HTMLElement): boolean {
     const old = this.tooltipListeners.get(el);
     if (old) {
+      old.cleanup();
       el.removeEventListener("mouseenter", old.enter);
       el.removeEventListener("mouseleave", old.leave);
       this.tooltipListeners.delete(el);

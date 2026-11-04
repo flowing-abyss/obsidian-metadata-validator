@@ -1,5 +1,5 @@
-import type { Component, EventRef, TFile } from "obsidian";
-import { App, Modal, setIcon } from "obsidian";
+import type { TFile } from "obsidian";
+import { App, Component, Modal, setIcon } from "obsidian";
 import type { FieldType, ManifestField, ResolvedSchema, ValidationResult } from "../types";
 import { ruleLabel } from "../rules/runner";
 import { ValidationEngine } from "../validation/engine";
@@ -7,6 +7,7 @@ import { PickerModal } from "./picker-modal";
 import { DescriptionHelp } from "./description-help";
 import { descriptionText } from "../utils/descriptions";
 import { loadFieldOptions } from "../schema/field-options";
+import { createDateInput } from "./date-input";
 import type { showValidatorTooltip as showValidatorTooltipType } from "./validator-tooltip";
 
 const FIELD_TYPE_ICON: Record<FieldType, string> = {
@@ -36,8 +37,13 @@ export class ContextMenuModal extends Modal {
   private optionalExpanded = false;
   /** Local frontmatter — updated immediately on save (no cache round-trip) */
   private localFrontmatter: Record<string, unknown> = {};
-  /** EventRef for metadataCache sync — unregistered on close */
-  private cacheEventRef: EventRef | null = null;
+  /** Each opening owns its async work, help, event subscriptions, and tooltip. */
+  private modalScope: Component | null = null;
+  private refreshRevision = 0;
+  private tooltipCleanup: (() => void) | null = null;
+  private renderGeneration = 0;
+  private readonly pendingFrames = new Map<number, Window>();
+  private readonly pendingTimers = new Map<number, Window>();
 
   private readonly enableJs: boolean;
   private readonly owner: Component | undefined;
@@ -62,25 +68,37 @@ export class ContextMenuModal extends Modal {
   }
 
   async onOpen(): Promise<void> {
-    this.owner?.addChild(this.descriptions);
-    this.descriptions.load();
+    if (this.modalScope) return;
+    const scope = new Component();
+    this.modalScope = scope;
+    scope.load();
+    this.owner?.addChild(scope);
+    scope.addChild(this.descriptions);
+    scope.register(() => {
+      if (this.modalScope === scope) {
+        this.modalScope = null;
+        this.close();
+      }
+      this.clearRenderResources();
+      this.contentEl.empty();
+    });
     const cache = this.app.metadataCache.getFileCache(this.file);
     this.localFrontmatter = { ...(cache?.frontmatter ?? {}) };
     delete this.localFrontmatter["position"];
-    const results = await this.validateForDisplay();
-    this.render(this.localFrontmatter, this.buildResultMap(results));
+    await this.refreshDisplay();
+    if (this.modalScope !== scope) return;
 
     // Sync with external file changes (e.g. native Obsidian properties panel edits)
-    this.cacheEventRef = this.app.metadataCache.on("changed", (changedFile) => {
-      if (changedFile.path !== this.file.path) return;
-      const fresh = this.app.metadataCache.getFileCache(this.file);
-      const freshFm = { ...(fresh?.frontmatter ?? {}) } as Record<string, unknown>;
-      delete freshFm["position"];
-      this.localFrontmatter = freshFm;
-      void this.validateForDisplay().then((r) =>
-        this.render(this.localFrontmatter, this.buildResultMap(r))
-      );
-    });
+    scope.registerEvent(
+      this.app.metadataCache.on("changed", (changedFile) => {
+        if (changedFile.path !== this.file.path) return;
+        const fresh = this.app.metadataCache.getFileCache(this.file);
+        const freshFm = { ...(fresh?.frontmatter ?? {}) } as Record<string, unknown>;
+        delete freshFm["position"];
+        this.localFrontmatter = freshFm;
+        void this.refreshDisplay();
+      })
+    );
   }
 
   /**
@@ -91,6 +109,36 @@ export class ContextMenuModal extends Modal {
   private async validateForDisplay(): Promise<ValidationResult[]> {
     const copy = { ...this.localFrontmatter };
     return this.engine.validate(this.file, copy, this.schema, { skipRules: true });
+  }
+
+  private async refreshDisplay(): Promise<void> {
+    const scope = this.modalScope;
+    if (!scope) return;
+    const revision = ++this.refreshRevision;
+    const results = await this.validateForDisplay();
+    if (this.modalScope !== scope || revision !== this.refreshRevision) return;
+    this.render(this.localFrontmatter, this.buildResultMap(results));
+  }
+
+  private clearRenderResources(): void {
+    this.renderGeneration++;
+    this.tooltipCleanup?.();
+    this.tooltipCleanup = null;
+    for (const [id, win] of this.pendingFrames) win.cancelAnimationFrame(id);
+    this.pendingFrames.clear();
+    for (const [id, win] of this.pendingTimers) win.clearTimeout(id);
+    this.pendingTimers.clear();
+  }
+
+  private scheduleRenderCallback(anchor: HTMLElement, callback: () => void, delay: number): void {
+    const win = anchor.ownerDocument.defaultView;
+    if (!win) return;
+    const generation = this.renderGeneration;
+    const timer = win.setTimeout(() => {
+      this.pendingTimers.delete(timer);
+      if (generation === this.renderGeneration && anchor.isConnected) callback();
+    }, delay);
+    this.pendingTimers.set(timer, win);
   }
 
   private buildResultMap(results: ValidationResult[]): Map<string, ValidationResult[]> {
@@ -137,7 +185,7 @@ export class ContextMenuModal extends Modal {
 
     apply();
     // Some link widgets settle asynchronously; run once more shortly after render.
-    window.setTimeout(apply, 60);
+    this.scheduleRenderCallback(container, apply, 60);
   }
 
   private decorateInternalLink(el: HTMLAnchorElement, target: string): void {
@@ -160,6 +208,7 @@ export class ContextMenuModal extends Modal {
     resultMap: Map<string, ValidationResult[]>
   ): void {
     const { contentEl } = this;
+    this.clearRenderResources();
     this.descriptions.clear();
     contentEl.empty();
     contentEl.addClass("mv-context-modal");
@@ -294,9 +343,12 @@ export class ContextMenuModal extends Modal {
       errEl.addClass("has-errors");
       errEl.addEventListener("click", (e) => {
         e.stopPropagation();
+        const scope = this.modalScope;
         void import("./validator-tooltip").then(
           (mod: { showValidatorTooltip: typeof showValidatorTooltipType }) => {
-            mod.showValidatorTooltip(errEl, errors);
+            if (!scope || this.modalScope !== scope || !errEl.isConnected) return;
+            this.tooltipCleanup?.();
+            this.tooltipCleanup = mod.showValidatorTooltip(errEl, errors, this.app);
           }
         );
       });
@@ -360,10 +412,14 @@ export class ContextMenuModal extends Modal {
           input.addEventListener("blur", () => {
             this.saveField(fieldKey, input.value.trim() || null);
           });
-          window.setTimeout(() => {
-            input.focus();
-            input.select();
-          }, 0);
+          this.scheduleRenderCallback(
+            input,
+            () => {
+              input.focus();
+              input.select();
+            },
+            0
+          );
         };
 
         if (urlVal) {
@@ -437,10 +493,8 @@ export class ContextMenuModal extends Modal {
       }
 
       case "date": {
-        const input = container.createEl("input", { type: "date" });
-        if (typeof currentValue === "string") input.value = currentValue;
-        input.addEventListener("change", () => {
-          this.saveField(fieldKey, input.value || null);
+        createDateInput(container, currentValue, fieldDef.format, (value) => {
+          this.saveField(fieldKey, value);
         });
         break;
       }
@@ -692,9 +746,7 @@ export class ContextMenuModal extends Modal {
       this.localFrontmatter[fieldKey] = value;
     }
     this.applySchemaOrder();
-    void this.validateForDisplay().then((results) =>
-      this.render(this.localFrontmatter, this.buildResultMap(results))
-    );
+    void this.refreshDisplay();
   }
 
   /**
@@ -758,9 +810,7 @@ export class ContextMenuModal extends Modal {
     this.applySchemaOrder();
 
     // Re-render using a copy so engine auto-fixes don't mutate localFrontmatter
-    void this.validateForDisplay().then((results) =>
-      this.render(this.localFrontmatter, this.buildResultMap(results))
-    );
+    void this.refreshDisplay();
 
     // Persist to file (fire and forget)
     void this.app.fileManager.processFrontMatter(this.file, (fm: Record<string, unknown>) => {
@@ -905,17 +955,23 @@ export class ContextMenuModal extends Modal {
       toggle.setText(clamped ? "Show less" : "Show more");
     });
     // Overflow is only measurable once the footer is laid out.
-    window.requestAnimationFrame(() => {
+    const win = footer.ownerDocument.defaultView;
+    if (!win) return;
+    const generation = this.renderGeneration;
+    const frame = win.requestAnimationFrame(() => {
+      this.pendingFrames.delete(frame);
+      if (generation !== this.renderGeneration) return;
       toggle.toggleClass("mv-hidden", line.scrollHeight <= line.clientHeight);
     });
+    this.pendingFrames.set(frame, win);
   }
 
   onClose(): void {
-    if (this.owner) this.owner.removeChild(this.descriptions);
-    else this.descriptions.unload();
-    if (this.cacheEventRef) {
-      this.app.metadataCache.offref(this.cacheEventRef);
-      this.cacheEventRef = null;
+    const scope = this.modalScope;
+    this.modalScope = null;
+    if (scope) {
+      if (this.owner) this.owner.removeChild(scope);
+      else scope.unload();
     }
     this.contentEl.empty();
   }

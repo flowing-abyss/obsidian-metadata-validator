@@ -49,6 +49,9 @@ export class PropertyDecorator {
   /** Keyed by file path — avoids re-running validation when frontmatter hasn't changed */
   private readonly resultCache = new Map<string, CachedResult>();
   private lastDecoratedFilePath: string | null = null;
+  private tooltipCleanup: (() => void) | null = null;
+  private generation = 0;
+  private decorationRevision = 0;
 
   constructor(
     app: App,
@@ -63,6 +66,8 @@ export class PropertyDecorator {
   }
 
   attach(): void {
+    if (this.observer) return;
+    this.generation++;
     this.descriptions.load();
     // MutationObserver catches incremental property row additions (e.g. while
     // Obsidian is still building the properties panel). Short debounce to avoid
@@ -90,10 +95,13 @@ export class PropertyDecorator {
   }
 
   detach(): void {
+    this.generation++;
     this.descriptions.unload();
     this.observer?.disconnect();
     this.observer = null;
     if (this.debounceTimer) window.clearTimeout(this.debounceTimer);
+    this.debounceTimer = null;
+    this.clearIcons();
   }
 
   /** Invalidate cache for a specific file path when its metadata changes. */
@@ -110,13 +118,19 @@ export class PropertyDecorator {
    * Call this when the schema changes so re-decoration picks up the fresh fieldDefs.
    */
   clearIcons(): void {
+    this.tooltipCleanup?.();
+    this.tooltipCleanup = null;
     this.descriptions.clear();
-    activeDocument
-      .querySelectorAll(`[${PICKER_ATTR}],[${VALIDATOR_ATTR}]`)
-      .forEach((el) => el.remove());
-    activeDocument
-      .querySelectorAll<HTMLElement>(`.metadata-property.${HAS_PICKER_CLASS}`)
-      .forEach((row) => row.classList.remove(HAS_PICKER_CLASS));
+    const documents = new Set([this.app.workspace.containerEl.ownerDocument, activeDocument]);
+    this.app.workspace.iterateAllLeaves((leaf) =>
+      documents.add(leaf.view.containerEl.ownerDocument)
+    );
+    for (const doc of documents) {
+      doc.querySelectorAll(`[${PICKER_ATTR}],[${VALIDATOR_ATTR}]`).forEach((el) => el.remove());
+      doc
+        .querySelectorAll<HTMLElement>(`.metadata-property.${HAS_PICKER_CLASS}`)
+        .forEach((row) => row.classList.remove(HAS_PICKER_CLASS));
+    }
   }
 
   /**
@@ -134,6 +148,9 @@ export class PropertyDecorator {
   }
 
   async decorateAll(): Promise<void> {
+    const generation = this.generation;
+    const revision = ++this.decorationRevision;
+    const doc = activeDocument;
     if (!this.settings.showInlineErrors) {
       this.lastDecoratedFilePath = null;
       this.clearIcons();
@@ -168,6 +185,7 @@ export class PropertyDecorator {
       results = cached.results;
     } else {
       results = await this.engine.validate(file, frontmatter, schema, { skipRules: true });
+      if (generation !== this.generation || revision !== this.decorationRevision) return;
       this.resultCache.set(file.path, { fmHash, results });
     }
 
@@ -180,7 +198,7 @@ export class PropertyDecorator {
 
     const normalizedSchemaKeys = this.buildNormalizedSchemaKeyMap(schema);
 
-    const rows = Array.from(activeDocument.querySelectorAll<HTMLElement>(".metadata-property"));
+    const rows = Array.from(doc.querySelectorAll<HTMLElement>(".metadata-property"));
     this.descriptions.prune();
     for (const row of rows) {
       const rowKey = row.getAttribute("data-property-key");
@@ -276,6 +294,7 @@ export class PropertyDecorator {
     if (isPicker) {
       btn.addEventListener("click", (e) => {
         e.stopPropagation();
+        const generation = this.generation;
         // Read fresh frontmatter at click time — avoids stale-closure bug when
         // the user edits values through the native properties panel.
         const fresh = (this.app.metadataCache.getFileCache(file)?.frontmatter ?? {}) as Record<
@@ -283,6 +302,7 @@ export class PropertyDecorator {
           unknown
         >;
         void import("./picker-modal").then((mod: { PickerModal: typeof PickerModalType }) => {
+          if (generation !== this.generation || !btn.isConnected) return;
           new mod.PickerModal(
             this.app,
             fieldKey,
@@ -311,6 +331,7 @@ export class PropertyDecorator {
     } else {
       btn.addEventListener("click", (e) => {
         e.stopPropagation();
+        const generation = this.generation;
         // Read fresh frontmatter at click time — same stale-closure fix as picker/boolean.
         const fresh = (this.app.metadataCache.getFileCache(file)?.frontmatter ?? {}) as Record<
           string,
@@ -318,6 +339,7 @@ export class PropertyDecorator {
         >;
         void import("./quick-edit-modal").then(
           (mod: { QuickEditModal: typeof QuickEditModalType }) => {
+            if (generation !== this.generation || !btn.isConnected) return;
             new mod.QuickEditModal(this.app, file, fieldKey, fieldDef, fresh[fieldKey]).open();
           }
         );
@@ -344,9 +366,12 @@ export class PropertyDecorator {
 
     icon.addEventListener("click", (e) => {
       e.stopPropagation();
+      const generation = this.generation;
       void import("./validator-tooltip").then(
         (mod: { showValidatorTooltip: typeof showValidatorTooltipType }) => {
-          mod.showValidatorTooltip(icon, errors);
+          if (generation !== this.generation || !icon.isConnected) return;
+          this.tooltipCleanup?.();
+          this.tooltipCleanup = mod.showValidatorTooltip(icon, errors, this.app);
         }
       );
     });

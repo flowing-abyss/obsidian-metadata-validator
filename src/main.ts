@@ -59,9 +59,13 @@ export default class MetadataValidatorPlugin extends Plugin {
   /** While the vault auto-fix runs, per-file change events are ignored (it redraws at the end) */
   private batchRunning = false;
   private lastUiYield = 0;
+  /** Invalidates startup continuations when this plugin is unloaded or loaded again. */
+  private loadGeneration = 0;
 
   async onload(): Promise<void> {
+    const generation = ++this.loadGeneration;
     await this.loadSettings();
+    if (generation !== this.loadGeneration) return;
 
     // Initialize all layers — but don't load vault files yet (vault not ready)
     this.cache = new ManifestCache(this.app, this.settings.schemasRoot);
@@ -184,8 +188,10 @@ export default class MetadataValidatorPlugin extends Plugin {
 
     // === CRITICAL: wait for vault to be fully indexed before loading schemas ===
     this.app.workspace.onLayoutReady(async () => {
+      if (generation !== this.loadGeneration) return;
       // Load schemas from vault
       await this.cache.load();
+      if (generation !== this.loadGeneration) return;
       this.resolver.rebuild();
 
       // Start DOM decoration
@@ -480,6 +486,7 @@ export default class MetadataValidatorPlugin extends Plugin {
       // Bases decorator (lazy import)
       void import("./ui/bases-decorator").then(
         (mod: { BasesDecorator: typeof BasesDecoratorType }) => {
+          if (generation !== this.loadGeneration) return;
           const basesDecorator = new mod.BasesDecorator(this.app, this.resolver, this.settings);
           basesDecorator.attach();
           this.register(() => basesDecorator.detach());
@@ -489,6 +496,7 @@ export default class MetadataValidatorPlugin extends Plugin {
       // Bases validator (lazy import)
       void import("./ui/bases-validator").then(
         (mod: { BasesValidator: typeof BasesValidatorType }) => {
+          if (generation !== this.loadGeneration) return;
           this.basesValidator = new mod.BasesValidator(
             this.app,
             this.resolver,
@@ -520,9 +528,10 @@ export default class MetadataValidatorPlugin extends Plugin {
   }
 
   onunload(): void {
-    this.decorator.detach();
-    this.cssInjector.remove();
-    this.badges.clearAll();
+    this.loadGeneration++;
+    this.decorator?.detach();
+    this.cssInjector?.remove();
+    this.badges?.clearAll();
   }
 
   async reloadSchemas(): Promise<void> {
@@ -548,6 +557,7 @@ export default class MetadataValidatorPlugin extends Plugin {
   }
 
   private async validateAndUpdate(file: TFile): Promise<void> {
+    const generation = this.loadGeneration;
     const previousPath = file.path;
     const hashBefore = this.frontmatterHash(file);
     const { schema, results, moved, written } = await validateNote(
@@ -560,6 +570,7 @@ export default class MetadataValidatorPlugin extends Plugin {
       },
       file
     );
+    if (generation !== this.loadGeneration) return;
     const previousHash = this.lastValidatedHash.get(previousPath);
     this.lastValidatedHash.delete(previousPath);
     this.lastValidatedHash.set(file.path, hashBefore);

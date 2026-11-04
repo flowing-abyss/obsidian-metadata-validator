@@ -5,23 +5,31 @@
  * Uses delegated capture listeners; native inline editors keep their left-clicks.
  * PickerModal and QuickEditModal are lazily imported on first click.
  */
-import { App, Component, TFile, type EventRef } from "obsidian";
+import { App, Component, TFile } from "obsidian";
 import type { SchemaResolver } from "../schema/resolver";
 import type { PluginSettings } from "../settings";
 import type { PickerModal as PickerModalType } from "./picker-modal";
 import type { QuickEditModal as QuickEditModalType } from "./quick-edit-modal";
+import { resolveBasesFilePath } from "./bases-file";
+import { watchWorkspaceDocuments } from "./workspace-documents";
 
 const PICKER_TYPES = new Set(["select", "multiselect", "link", "multilink"]);
-const CHECKBOX_SELECTOR = "input[type='checkbox'], [role='checkbox']";
+// Match controls and their icon descendants before classifying a click as a value.
+const NATIVE_CONTROL_SELECTOR =
+  "input[type='checkbox'], [role='checkbox'], .multi-select-pill-remove-button";
 const NATIVE_EDITOR_SELECTOR = "input, textarea, select, [contenteditable]";
 const CONTAINERS = new Set(["DIV", "TD", "TR", "TABLE", "TBODY", "THEAD"]);
+
+interface DocumentState {
+  active: boolean;
+  pendingCleanups: Set<() => void>;
+}
 
 export class BasesDecorator {
   private readonly app: App;
   private readonly resolver: SchemaResolver;
   private readonly settings: PluginSettings;
   private component: Component | null = null;
-  private readonly pendingCleanups = new Set<() => void>();
 
   constructor(app: App, resolver: SchemaResolver, settings: PluginSettings) {
     this.app = app;
@@ -34,24 +42,28 @@ export class BasesDecorator {
     const component = new Component();
     this.component = component;
     component.load();
-    const body = activeDocument.body;
-    component.registerDomEvent(body, "click", (e) => this.onClick(e), { capture: true });
-    component.registerDomEvent(body, "contextmenu", (e) => this.onContextMenu(e), {
-      capture: true,
-    });
+    watchWorkspaceDocuments(component, this.app.workspace, (doc, scope) => {
+      const state: DocumentState = { active: true, pendingCleanups: new Set() };
+      scope.register(() => {
+        state.active = false;
+        for (const cleanup of state.pendingCleanups) cleanup();
+        state.pendingCleanups.clear();
+      });
+      const body = doc.body;
+      scope.registerDomEvent(body, "click", (e) => this.onClick(e, state), { capture: true });
+      scope.registerDomEvent(body, "contextmenu", (e) => this.onContextMenu(e, state), {
+        capture: true,
+      });
 
-    // Intercept right-click mousedown at WINDOW level (above document in the capture chain).
-    // Bases is a built-in plugin loaded before us, so its document-level capture handlers
-    // are registered first and fire before ours. By moving to window-capture we are guaranteed
-    // to fire before any document-level handler — stopPropagation here prevents Bases from
-    // ever seeing the mousedown and starting a "pending edit" that would later commit the old
-    // value and race with our picker's save.
-    component.registerDomEvent(body.win, "mousedown", (e) => this.onMouseDown(e), {
-      capture: true,
-    });
-    component.register(() => {
-      for (const cleanup of this.pendingCleanups) cleanup();
-      this.pendingCleanups.clear();
+      // Intercept right-click mousedown at WINDOW level (above document in the capture chain).
+      // Bases is a built-in plugin loaded before us, so its document-level capture handlers
+      // are registered first and fire before ours. By moving to window-capture we are guaranteed
+      // to fire before any document-level handler — stopPropagation here prevents Bases from
+      // ever seeing the mousedown and starting a "pending edit" that would later commit the old
+      // value and race with our picker's save.
+      scope.registerDomEvent(body.win, "mousedown", (e) => this.onMouseDown(e), {
+        capture: true,
+      });
     });
   }
 
@@ -94,7 +106,7 @@ export class BasesDecorator {
 
     // Skip right-clicks on links — let Obsidian handle the file context menu
     if (target.closest("a") ?? target.closest("[data-href]")) return;
-    if (target.closest(CHECKBOX_SELECTOR)) return;
+    if (target.closest(NATIVE_CONTROL_SELECTOR)) return;
 
     const cell = target.closest<HTMLElement>(".bases-td[data-property]");
     if (!cell) return;
@@ -110,9 +122,7 @@ export class BasesDecorator {
 
     const row = cell.closest<HTMLElement>(".bases-tr");
     if (!row) return;
-    const fileCell = row.querySelector<HTMLElement>(".bases-td[data-property='file.name']");
-    const filePath =
-      fileCell?.querySelector<HTMLElement>("[data-href]")?.getAttribute("data-href") ?? null;
+    const filePath = resolveBasesFilePath(this.app, row);
     if (!filePath) return;
 
     const file = this.app.vault.getAbstractFileByPath(filePath);
@@ -129,9 +139,8 @@ export class BasesDecorator {
     return { file, fieldKey, fieldDef, schema, cell };
   }
 
-  private onContextMenu(e: MouseEvent): void {
-    const component = this.component;
-    if (!component) return;
+  private onContextMenu(e: MouseEvent, state: DocumentState): void {
+    if (!state.active) return;
     const context = this.resolveContextMenu(e);
     if (!context) return;
     const { file, fieldKey, fieldDef, schema, cell } = context;
@@ -167,72 +176,19 @@ export class BasesDecorator {
     // synchronously before our modal steals focus.
     let frame = 0;
     const cancelFrame = () => viewWindow.cancelAnimationFrame(frame);
-    this.pendingCleanups.add(cancelFrame);
+    state.pendingCleanups.add(cancelFrame);
     frame = viewWindow.requestAnimationFrame(() => {
-      this.pendingCleanups.delete(cancelFrame);
-      if (this.component !== component) return;
+      state.pendingCleanups.delete(cancelFrame);
+      if (!state.active) return;
       // Re-read frontmatter at open time so the picker shows the latest value.
       const freshFm = (app.metadataCache.getFileCache(capturedFile)?.frontmatter ?? {}) as Record<
         string,
         unknown
       >;
 
-      // After the picker saves a scalar value, Bases may commit its own stale edit
-      // session (started on mousedown) slightly later — writing the old value back via
-      // vault.modify or processFrontMatter.  We detect this through metadataCache.changed:
-      // once we confirm the correct value reached the cache, we watch for a revert and
-      // immediately re-apply.  Array values are skipped (multiselect with unmanaged
-      // entries is complex; the path through processFrontMatter handles those correctly).
-      const buildOnSaved = (fieldKey: string, file: TFile) => (savedValue: unknown) => {
-        if (this.component !== component) return;
-        if (typeof savedValue !== "string" && savedValue !== null) return;
-
-        let seenCorrect = false;
-        const deadline = Date.now() + 3000;
-        let ref: EventRef | null = null;
-        let timer: number | undefined;
-
-        const cleanup = () => {
-          if (ref) {
-            app.metadataCache.offref(ref);
-            ref = null;
-          }
-          if (timer !== undefined) viewWindow.clearTimeout(timer);
-          this.pendingCleanups.delete(cleanup);
-        };
-
-        this.pendingCleanups.add(cleanup);
-        ref = app.metadataCache.on("changed", (changedFile: TFile) => {
-          if (changedFile.path !== file.path) return;
-          if (Date.now() > deadline) {
-            cleanup();
-            return;
-          }
-          const fm = (app.metadataCache.getFileCache(file)?.frontmatter ?? {}) as Record<
-            string,
-            unknown
-          >;
-          const current = fm[fieldKey];
-          if (current === savedValue) {
-            // Our value is now in the cache — start watching for a Bases revert.
-            seenCorrect = true;
-          } else if (seenCorrect) {
-            // Value was correct but has been overwritten (Bases committed old value).
-            cleanup();
-            void app.fileManager.processFrontMatter(file, (latestFm) => {
-              const latestFrontmatter = latestFm as Record<string, unknown>;
-              latestFrontmatter[fieldKey] = savedValue;
-            });
-          }
-        });
-
-        // Safety net: always unregister after the watch window closes.
-        timer = viewWindow.setTimeout(cleanup, 3100);
-      };
-
       if (PICKER_TYPES.has(capturedFieldDef.type)) {
         void import("./picker-modal").then((mod: { PickerModal: typeof PickerModalType }) => {
-          if (this.component !== component) return;
+          if (!state.active) return;
           new mod.PickerModal(
             app,
             capturedFieldKey,
@@ -240,14 +196,14 @@ export class BasesDecorator {
             freshFm[capturedFieldKey],
             capturedSchema,
             capturedFile,
-            buildOnSaved(capturedFieldKey, capturedFile),
+            undefined,
             this.settings.enableJsExecution
           ).open();
         });
       } else {
         void import("./quick-edit-modal").then(
           (mod: { QuickEditModal: typeof QuickEditModalType }) => {
-            if (this.component !== component) return;
+            if (!state.active) return;
             new mod.QuickEditModal(
               app,
               capturedFile,
@@ -261,9 +217,8 @@ export class BasesDecorator {
     });
   }
 
-  private onClick(e: MouseEvent): void {
-    const component = this.component;
-    if (!component) return;
+  private onClick(e: MouseEvent, state: DocumentState): void {
+    if (!state.active) return;
     if (!this.settings.interceptBases) return;
 
     const target = e.target as HTMLElement | null;
@@ -282,7 +237,7 @@ export class BasesDecorator {
     // Bases starts native edits on mousedown, before this click. Opening a modal
     // here leaves that edit alive and its stale value can overwrite our save.
     // Keep left-clicks native; the schema-aware editor is available on right-click.
-    if (this.isNativeEditor(target, cell) || target.closest(CHECKBOX_SELECTOR)) return;
+    if (this.isNativeEditor(target, cell) || target.closest(NATIVE_CONTROL_SELECTOR)) return;
 
     // Only intercept left-clicks on actual value elements (chips, spans, text nodes).
     // Container elements (div, td) mean the user clicked on empty padding — let Bases handle it.
@@ -295,13 +250,11 @@ export class BasesDecorator {
     const fieldKey = rawProp.slice("note.".length);
     if (!fieldKey) return;
 
-    // Resolve file path from the file.name cell in the same row
+    // Resolve the row even when the file-name column is outside the viewport.
     const row = cell.closest<HTMLElement>(".bases-tr");
     if (!row) return;
 
-    const fileCell = row.querySelector<HTMLElement>(".bases-td[data-property='file.name']");
-    const filePath =
-      fileCell?.querySelector<HTMLElement>("[data-href]")?.getAttribute("data-href") ?? null;
+    const filePath = resolveBasesFilePath(this.app, row);
     if (!filePath) return;
 
     const file = this.app.vault.getAbstractFileByPath(filePath);
@@ -321,7 +274,7 @@ export class BasesDecorator {
 
     if (PICKER_TYPES.has(fieldDef.type)) {
       void import("./picker-modal").then((mod: { PickerModal: typeof PickerModalType }) => {
-        if (this.component !== component) return;
+        if (!state.active) return;
         new mod.PickerModal(
           this.app,
           fieldKey,
@@ -336,7 +289,7 @@ export class BasesDecorator {
     } else {
       void import("./quick-edit-modal").then(
         (mod: { QuickEditModal: typeof QuickEditModalType }) => {
-          if (this.component !== component) return;
+          if (!state.active) return;
           new mod.QuickEditModal(this.app, file, fieldKey, fieldDef, frontmatter[fieldKey]).open();
         }
       );

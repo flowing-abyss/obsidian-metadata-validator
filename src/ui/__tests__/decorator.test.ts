@@ -1,5 +1,5 @@
-import type { App, TFile } from "obsidian";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { type App, Modal, type TFile } from "obsidian";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PluginSettings } from "../../settings";
 import type { ResolvedSchema, ValidationResult } from "../../types";
 import type { SchemaResolver } from "../../schema/resolver";
@@ -50,6 +50,8 @@ function makeDecoratorContext(results: ValidationResult[] = []) {
 
   const app = {
     workspace: {
+      containerEl: document.body,
+      iterateAllLeaves: vi.fn(),
       getActiveFile: vi.fn(() => activeFile),
     },
     metadataCache: {
@@ -75,6 +77,9 @@ function makeDecoratorContext(results: ValidationResult[] = []) {
 
   return {
     decorator,
+    app,
+    engine,
+    resolver,
     setActiveFile: (path: string) => {
       activeFile = makeFile(path);
     },
@@ -92,6 +97,10 @@ function renderPropertyRow(): void {
 describe("PropertyDecorator", () => {
   beforeEach(() => {
     document.body.innerHTML = "";
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
   });
 
   it("replaces picker button context when the active note changes but the row DOM is reused", async () => {
@@ -157,6 +166,83 @@ describe("PropertyDecorator", () => {
     icon?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
     await vi.waitFor(() => {
       expect(document.getElementById("mv-validator-tooltip")).not.toBeNull();
+    });
+    decorator.detach();
+  });
+
+  it("cleans icons in the original window and cancels pending tooltips after focus moves", async () => {
+    const { decorator } = makeDecoratorContext([
+      {
+        field: "tags",
+        severity: "error",
+        message: "Bad",
+        rule: "options",
+        manifestPath: "schema.md",
+        autoFixed: false,
+      },
+    ]);
+    renderPropertyRow();
+    await decorator.decorateAll();
+    const icon = document.querySelector<HTMLElement>("[data-mv-validator]")!;
+    icon.click();
+    const other = document.implementation.createHTMLDocument("Popout");
+    vi.stubGlobal("activeDocument", other);
+    decorator.detach();
+    await vi.dynamicImportSettled();
+    expect(document.querySelector("[data-mv-validator], [data-mv-picker]")).toBeNull();
+    expect(document.getElementById("mv-validator-tooltip")).toBeNull();
+    expect(other.getElementById("mv-validator-tooltip")).toBeNull();
+  });
+
+  it("does not replace the current note's picker with a previous note's pending result", async () => {
+    const { decorator, engine, setActiveFile } = makeDecoratorContext();
+    renderPropertyRow();
+    let finish!: (results: ValidationResult[]) => void;
+    vi.mocked(engine.validate).mockReturnValueOnce(new Promise((resolve) => (finish = resolve)));
+    const first = decorator.decorateAll();
+    setActiveFile("Notes/second.md");
+    await decorator.decorateAll();
+    finish([]);
+    await first;
+    expect(
+      document.querySelector("[data-mv-picker]")?.getAttribute("data-mv-picker-context")
+    ).toContain("Notes/second.md");
+    decorator.detach();
+  });
+
+  describe.each(["select", "date"] as const)("%s editor loading", (type) => {
+    async function setup() {
+      const context = makeDecoratorContext();
+      vi.mocked(context.resolver.resolveForNote).mockReturnValue({
+        ...makeSchema("schemas/first/manifest.md"),
+        fields: { tags: { type } },
+      });
+      renderPropertyRow();
+      await context.decorator.decorateAll();
+      const open = vi.spyOn(Modal.prototype, "open").mockImplementation(() => {});
+      const button = document.querySelector<HTMLElement>("[data-mv-picker]")!;
+      return { ...context, open, button };
+    }
+
+    it.each(["detach", "note change"])("does not open an editor after %s", async (operation) => {
+      const { decorator, setActiveFile, button, open } = await setup();
+      button.click();
+      if (operation === "detach") decorator.detach();
+      else {
+        setActiveFile("Notes/second.md");
+        await decorator.decorateAll();
+      }
+      await vi.dynamicImportSettled();
+      expect(open).not.toHaveBeenCalled();
+      decorator.detach();
+    });
+
+    it("opens the editor while its button remains current", async () => {
+      const { decorator, button, open } = await setup();
+      button.click();
+      await vi.dynamicImportSettled();
+      expect(open).toHaveBeenCalledOnce();
+      decorator.detach();
     });
   });
 });

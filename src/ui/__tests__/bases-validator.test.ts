@@ -1,10 +1,29 @@
-import { type App, TFile } from "obsidian";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { type App, Component, Events, type EventRef, TFile } from "obsidian";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PluginSettings } from "../../settings";
 import type { ResolvedSchema, ValidationResult } from "../../types";
 import type { SchemaResolver } from "../../schema/resolver";
 import type { ValidationEngine } from "../../validation/engine";
 import { BasesValidator } from "../bases-validator";
+
+const validators: BasesValidator[] = [];
+
+function makeWorkspace() {
+  const events = new Events();
+  return Object.assign(events, {
+    containerEl: document.body,
+    iterateAllLeaves: vi.fn(),
+  });
+}
+
+const error: ValidationResult = {
+  field: "status",
+  severity: "error",
+  message: "Invalid option.",
+  rule: "options",
+  manifestPath: "schemas/proj/manifest.md",
+  autoFixed: false,
+};
 
 // ── DOM helpers ──────────────────────────────────────────────
 
@@ -55,6 +74,7 @@ function makeContext(
   const file = makeFile("Notes/proj.md");
 
   const app = {
+    workspace: makeWorkspace(),
     vault: {
       getAbstractFileByPath: vi.fn((_path: string) => file),
     },
@@ -76,6 +96,8 @@ function makeContext(
   const settings = { showBasesErrors: true } as PluginSettings;
 
   const validator = new BasesValidator(app, resolver, engine, settings);
+  validators.push(validator);
+  validator.attach();
 
   return { validator, app, engine };
 }
@@ -85,6 +107,17 @@ function makeContext(
 describe("BasesValidator", () => {
   beforeEach(() => {
     document.body.innerHTML = "";
+    // obsidian-test-mocks records EventRefs but does not release them on unload.
+    vi.spyOn(Component.prototype, "registerEvent").mockImplementation(function (ref: EventRef) {
+      const event = ref as { e?: Events } | undefined;
+      if (event?.e) this.register(() => event.e?.offref(ref));
+    });
+  });
+
+  afterEach(() => {
+    for (const validator of validators.splice(0)) validator.detach();
+    vi.restoreAllMocks();
+    vi.useRealTimers();
   });
 
   it("applies mv-bases-error to a cell with an error result", async () => {
@@ -127,6 +160,42 @@ describe("BasesValidator", () => {
     const cell = document.querySelector<HTMLElement>(".bases-td[data-property='note.status']");
     expect(cell?.classList.contains("mv-bases-warning")).toBe(true);
     expect(cell?.classList.contains("mv-bases-error")).toBe(false);
+  });
+
+  it("keeps validation on rows whose file-name cell is outside the horizontal viewport", async () => {
+    renderBasesRow("Notes/proj.md", { status: "draft" });
+    const { validator, app, engine } = makeContext([
+      {
+        field: "status",
+        severity: "error",
+        message: "Invalid option.",
+        rule: "options",
+        manifestPath: "schemas/proj/manifest.md",
+        autoFixed: false,
+      },
+    ]);
+    const row = document.querySelector<HTMLElement>(".bases-tr")!;
+    const file = app.vault.getAbstractFileByPath("Notes/proj.md");
+    Object.assign(app.vault, {
+      _: {
+        "config-changed": [
+          {
+            ctx: {
+              viewContainerEl: row.closest(".bases-view"),
+              view: { rows: [{ el: row, entry: { file } }] },
+            },
+          },
+        ],
+      },
+    });
+    row.querySelector('[data-property="file.name"]')!.remove();
+
+    await validator.decorateBases();
+
+    expect(engine.validate).toHaveBeenCalledWith(file, expect.any(Object), expect.any(Object), {
+      skipRules: true,
+    });
+    expect(row.querySelector(".mv-bases-error")?.getAttribute("data-property")).toBe("note.status");
   });
 
   it("prefers mv-bases-error over mv-bases-warning when both exist on same field", async () => {
@@ -304,9 +373,8 @@ describe("BasesValidator", () => {
     const cell = document.querySelector<HTMLElement>(".bases-td[data-property='note.status']");
     cell?.dispatchEvent(new MouseEvent("mouseenter", { bubbles: true }));
 
-    await vi.waitFor(() => {
-      expect(document.getElementById("mv-validator-tooltip")).not.toBeNull();
-    });
+    await vi.dynamicImportSettled();
+    expect(document.getElementById("mv-validator-tooltip")).not.toBeNull();
   });
 
   it("redecorates only rows for the file reported by metadataCache.changed", async () => {
@@ -328,6 +396,7 @@ describe("BasesValidator", () => {
 
     let changed: ((file: TFile) => void) | null = null;
     const app = {
+      workspace: makeWorkspace(),
       vault: {
         getAbstractFileByPath: vi.fn((path: string) => (path === fileA.path ? fileA : fileB)),
       },
@@ -388,6 +457,7 @@ describe("BasesValidator", () => {
       </tbody></table></div>
     `;
     const app = {
+      workspace: makeWorkspace(),
       vault: {
         getAbstractFileByPath: vi.fn((path: string) => (path === fileA.path ? fileA : fileB)),
       },
@@ -466,5 +536,117 @@ describe("BasesValidator", () => {
     await validator.decorateBases();
 
     expect(cell?.classList.contains("mv-bases-error")).toBe(false);
+  });
+
+  it("attaches only one observer and metadata listener across repeated attach calls", () => {
+    const observe = vi.spyOn(MutationObserver.prototype, "observe");
+    const disconnect = vi.spyOn(MutationObserver.prototype, "disconnect");
+    const { validator, app } = makeContext();
+    validator.attach();
+    validator.attach();
+    expect(app.metadataCache.on).toHaveBeenCalledOnce();
+    expect(observe).toHaveBeenCalledOnce();
+    validator.detach();
+    expect(disconnect).toHaveBeenCalledOnce();
+  });
+
+  it("does not restore indicators or handlers when validation resolves after detach", async () => {
+    renderBasesRow("Notes/proj.md", { status: "draft" });
+    const { validator, engine } = makeContext();
+    let finish!: (results: ValidationResult[]) => void;
+    vi.mocked(engine.validate).mockReturnValueOnce(new Promise((resolve) => (finish = resolve)));
+    const cell = document.querySelector<HTMLElement>("[data-property='note.status']")!;
+    const add = vi.spyOn(cell, "addEventListener");
+    const pending = validator.decorateBases();
+    validator.detach();
+    finish([error]);
+    await pending;
+    expect(cell.classList.contains("mv-bases-error")).toBe(false);
+    expect(add).not.toHaveBeenCalled();
+  });
+
+  it("ignores validation from an earlier attachment after attaching again", async () => {
+    renderBasesRow("Notes/proj.md", { status: "draft" });
+    const { validator, engine } = makeContext();
+    let finish!: (results: ValidationResult[]) => void;
+    vi.mocked(engine.validate).mockReturnValueOnce(new Promise((resolve) => (finish = resolve)));
+    const pending = validator.decorateBases();
+    validator.detach();
+    validator.attach();
+    await validator.decorateBases();
+    finish([error]);
+    await pending;
+    expect(document.querySelector(".mv-bases-error")).toBeNull();
+    await validator.decorateBases();
+    expect(document.querySelector(".mv-bases-error")).toBeNull();
+  });
+
+  it.each(["leave", "detach"])("does not open a pending tooltip after %s", async (operation) => {
+    renderBasesRow("Notes/proj.md", { status: "draft" });
+    const { validator } = makeContext([error]);
+    await validator.decorateBases();
+    const cell = document.querySelector<HTMLElement>("[data-property='note.status']")!;
+    cell.dispatchEvent(new MouseEvent("mouseenter"));
+    if (operation === "leave") cell.dispatchEvent(new MouseEvent("mouseleave"));
+    else validator.detach();
+    await vi.dynamicImportSettled();
+    expect(document.getElementById("mv-validator-tooltip")).toBeNull();
+  });
+
+  it("decorates and cleans up each workspace window independently", async () => {
+    renderBasesRow("Notes/proj.md", { status: "draft" });
+    const other = document.implementation.createHTMLDocument("Popout");
+    other.body.innerHTML = document.body.innerHTML;
+    Object.defineProperty(other, "defaultView", { value: window });
+    const { validator, app } = makeContext([error]);
+    const disconnect = vi.spyOn(MutationObserver.prototype, "disconnect");
+    app.workspace.trigger("window-open", { doc: other });
+    await validator.decorateBases();
+    const cell = other.querySelector<HTMLElement>("[data-property='note.status']")!;
+    expect(cell.classList.contains("mv-bases-error")).toBe(true);
+    cell.dispatchEvent(new MouseEvent("mouseenter"));
+    await vi.dynamicImportSettled();
+    expect(other.getElementById("mv-validator-tooltip")).not.toBeNull();
+    app.workspace.trigger("window-close", { doc: other });
+    expect(disconnect).toHaveBeenCalledOnce();
+    expect(other.querySelector(".mv-bases-error")).toBeNull();
+    expect(other.getElementById("mv-validator-tooltip")).toBeNull();
+    expect(document.querySelector(".mv-bases-error")).not.toBeNull();
+    cell.dispatchEvent(new MouseEvent("mouseenter"));
+    await vi.dynamicImportSettled();
+    expect(other.getElementById("mv-validator-tooltip")).toBeNull();
+    validator.detach();
+    expect(disconnect).toHaveBeenCalledTimes(2);
+    expect(document.querySelector(".mv-bases-error")).toBeNull();
+  });
+
+  it("discards validation that completes after its window closes", async () => {
+    renderBasesRow("Notes/proj.md", { status: "draft" });
+    const other = document.implementation.createHTMLDocument("Popout");
+    other.body.innerHTML = document.body.innerHTML;
+    document.body.replaceChildren();
+    const { validator, app, engine } = makeContext();
+    app.workspace.trigger("window-open", { doc: other });
+    let finish!: (results: ValidationResult[]) => void;
+    vi.mocked(engine.validate).mockReturnValueOnce(new Promise((resolve) => (finish = resolve)));
+    const pending = validator.decorateBases();
+    app.workspace.trigger("window-close", { doc: other });
+    finish([error]);
+    await pending;
+    expect(other.querySelector(".mv-bases-error")).toBeNull();
+  });
+
+  it("does not overwrite a newer result when older frontmatter validation finishes last", async () => {
+    renderBasesRow("Notes/proj.md", { status: "draft" });
+    const { validator, app, engine } = makeContext();
+    let finish!: (results: ValidationResult[]) => void;
+    vi.mocked(engine.validate).mockReturnValueOnce(new Promise((resolve) => (finish = resolve)));
+    const pending = validator.decorateBases();
+    vi.mocked(app.metadataCache.getFileCache).mockReturnValue({ frontmatter: { status: "valid" } });
+    validator.invalidate("Notes/proj.md");
+    await validator.decorateBases();
+    finish([error]);
+    await pending;
+    expect(document.querySelector(".mv-bases-error")).toBeNull();
   });
 });

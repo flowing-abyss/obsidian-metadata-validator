@@ -1,11 +1,13 @@
-import { describe, it, expect, vi } from "vitest";
+import { afterEach, describe, it, expect, vi } from "vitest";
 import { ContextMenuModal } from "../context-menu-modal";
-import type { App, TFile } from "obsidian";
-import type { ManifestField, ResolvedSchema } from "../../types";
+import { type App, Component, Events, type EventRef, type TFile } from "obsidian";
+import type { ManifestField, ResolvedSchema, ValidationResult } from "../../types";
+import { ValidationEngine } from "../../validation/engine";
 
 function makeModal(
   schema: Partial<ResolvedSchema>,
-  getFields?: (p: string) => Record<string, ManifestField> | undefined
+  getFields?: (p: string) => Record<string, ManifestField> | undefined,
+  owner?: Component
 ) {
   const app = {
     metadataCache: { getFileCache: vi.fn().mockReturnValue(null) },
@@ -25,10 +27,123 @@ function makeModal(
     inheritanceChain: ["schemas/base/manifest.md", "schemas/book/manifest.md"],
     ...schema,
   };
-  return new ContextMenuModal(app, file, fullSchema, getFields);
+  return new ContextMenuModal(app, file, fullSchema, getFields, undefined, false, owner);
 }
 
 describe("ContextMenuModal", () => {
+  describe("async lifecycle", () => {
+    afterEach(() => vi.restoreAllMocks());
+
+    function setup(owner?: Component, schema: Partial<ResolvedSchema> = {}) {
+      const modal = makeModal(schema, undefined, owner);
+      const events = new Events();
+      const on = vi.fn(events.on.bind(events));
+      const offref = vi.fn(events.offref.bind(events));
+      Object.assign(modal.app.metadataCache, { on, offref });
+      Object.assign(modal.app.fileManager, {
+        processFrontMatter: vi.fn().mockResolvedValue(undefined),
+      });
+      // The library mock omits EventRef disposal from Component.unload.
+      vi.spyOn(Component.prototype, "registerEvent").mockImplementation(function (ref: EventRef) {
+        this.register(() => offref(ref));
+      });
+      let finish!: (results: ValidationResult[]) => void;
+      const validate = vi
+        .spyOn(ValidationEngine.prototype, "validate")
+        .mockReturnValueOnce(new Promise((resolve) => (finish = resolve)))
+        .mockResolvedValue([]);
+      return { modal, on, offref, finish, events, validate };
+    }
+
+    it("does not render or retain a cache listener when closed during initial validation", async () => {
+      const { modal, on, offref, finish } = setup();
+      const opening = modal.onOpen();
+      modal.onClose();
+      finish([]);
+      await opening;
+      expect(modal.contentEl.childElementCount).toBe(0);
+      expect(on.mock.calls.length - offref.mock.calls.length).toBe(0);
+    });
+
+    it("discards an in-flight refresh after the modal closes", async () => {
+      const { modal, finish, events, validate } = setup();
+      const opening = modal.onOpen();
+      finish([]);
+      await opening;
+      let finishRefresh!: (results: ValidationResult[]) => void;
+      validate.mockReturnValueOnce(new Promise((resolve) => (finishRefresh = resolve)));
+      events.trigger("changed", { path: "test.md" });
+      modal.onClose();
+      finishRefresh([]);
+      await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
+      expect(modal.contentEl.childElementCount).toBe(0);
+    });
+
+    it("cancels initial validation when the owning plugin unloads", async () => {
+      const owner = new Component();
+      owner.load();
+      const { modal, on, offref, finish } = setup(owner);
+      const opening = modal.onOpen();
+      owner.unload();
+      finish([]);
+      await opening;
+      expect(modal.contentEl.childElementCount).toBe(0);
+      expect(on.mock.calls.length - offref.mock.calls.length).toBe(0);
+      modal.onClose();
+    });
+
+    it.each(["saveField", "applyLocalChange"] as const)(
+      "discards %s validation after closing",
+      async (operation) => {
+        const { modal, finish, validate } = setup();
+        const opening = modal.onOpen();
+        finish([]);
+        await opening;
+        let finishSave!: (results: ValidationResult[]) => void;
+        validate.mockReturnValueOnce(new Promise((resolve) => (finishSave = resolve)));
+        (modal as unknown as Record<typeof operation, (key: string, value: unknown) => void>)[
+          operation
+        ]("status", "changed");
+        modal.onClose();
+        finishSave([]);
+        await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
+        expect(modal.contentEl.childElementCount).toBe(0);
+      }
+    );
+
+    it("disposes the old tooltip and footer measurement when rerendering", async () => {
+      const frame = vi.spyOn(window, "requestAnimationFrame").mockReturnValue(42);
+      const cancel = vi.spyOn(window, "cancelAnimationFrame");
+      const { modal, finish, events } = setup(undefined, {
+        fields: { status: { type: "text" } },
+        rules: [{ then: {} }],
+      });
+      const opening = modal.onOpen();
+      finish([
+        {
+          field: "status",
+          severity: "error",
+          message: "Bad",
+          rule: "options",
+          manifestPath: "schema.md",
+          autoFixed: false,
+        },
+      ]);
+      await opening;
+      document.body.append(modal.contentEl);
+      modal.contentEl.querySelector<HTMLElement>(".mv-field-err")!.click();
+      await vi.dynamicImportSettled();
+      expect(document.getElementById("mv-validator-tooltip")).not.toBeNull();
+      expect(frame).toHaveBeenCalledOnce();
+      events.trigger("changed", { path: "test.md" });
+      await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
+      expect(document.getElementById("mv-validator-tooltip")).toBeNull();
+      expect(cancel).toHaveBeenCalledWith(42);
+      modal.onClose();
+      modal.contentEl.remove();
+    });
+  });
+
   describe("toStr", () => {
     it("converts string", () => {
       const m = makeModal({});

@@ -1,4 +1,4 @@
-import { type App, type EventRef, TFile } from "obsidian";
+import { type App, Component, Events, type EventRef, TFile } from "obsidian";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { SchemaResolver } from "../../schema/resolver";
 import type { PluginSettings } from "../../settings";
@@ -71,7 +71,14 @@ function setup(valueHtml: string, field: ManifestField = { type: "number" }) {
     return ref;
   });
   const offref = vi.fn((ref: EventRef) => listeners.delete(ref));
+  const workspaceEvents = new Events();
+  const workspace = {
+    containerEl: document.body,
+    iterateAllLeaves: vi.fn(),
+    on: workspaceEvents.on.bind(workspaceEvents),
+  };
   const app = {
+    workspace,
     vault: { getAbstractFileByPath: vi.fn(() => file) },
     metadataCache: { getFileCache: vi.fn(() => ({ frontmatter })), on: onChanged, offref },
   } as unknown as App;
@@ -93,10 +100,26 @@ function setup(valueHtml: string, field: ManifestField = { type: "number" }) {
     listeners,
     onChanged,
     offref,
+    workspace,
+    workspaceEvents,
   };
 }
 
-function rightClick(target: HTMLElement): { down: MouseEvent; menu: MouseEvent } {
+function createPopout(cell: HTMLElement) {
+  const frame = document.createElement("iframe");
+  document.body.appendChild(frame);
+  const doc = frame.contentDocument!;
+  const win = frame.contentWindow!;
+  Object.defineProperty(doc.body, "win", { value: win });
+  doc.body.appendChild(cell.closest(".bases-view")!.cloneNode(true));
+  vi.spyOn(win, "requestAnimationFrame").mockImplementation((callback) => {
+    callback(0);
+    return 1;
+  });
+  return { doc, win, cell: doc.querySelector<HTMLElement>("[data-property='note.rating']")! };
+}
+
+function rightClick(target: Element): { down: MouseEvent; menu: MouseEvent } {
   const down = new MouseEvent("mousedown", { button: 2, bubbles: true, cancelable: true });
   const menu = new MouseEvent("contextmenu", { button: 2, bubbles: true, cancelable: true });
   target.dispatchEvent(down);
@@ -135,6 +158,12 @@ describe("BasesDecorator", () => {
     vi.spyOn(window, "requestAnimationFrame").mockImplementation((callback) => {
       callback(0);
       return 1;
+    });
+    // The mock only drops its EventRef array on unload. Supply Obsidian's real
+    // unregister behavior so these tests can detect leaked workspace handlers.
+    vi.spyOn(Component.prototype, "registerEvent").mockImplementation(function (ref) {
+      const eventRef = ref as EventRef & { e: Events };
+      this.register(() => eventRef.e.offref(ref));
     });
   });
 
@@ -177,6 +206,65 @@ describe("BasesDecorator", () => {
     expect(event.defaultPrevented).toBe(false);
     expect(openQuickEdit).not.toHaveBeenCalled();
     expect(openPicker).not.toHaveBeenCalled();
+  });
+
+  describe.each(["list", "multilink"] as const)("native %s value removal", (type) => {
+    const pillHtml = `
+      <div class="multi-select-pill">
+        <div class="multi-select-pill-content">first</div>
+        <div class="multi-select-pill-remove-button">
+          <svg class="svg-icon lucide-x"><path d="M18 6 6 18"></path></svg>
+        </div>
+      </div>
+      <div class="multi-select-pill"><div class="multi-select-pill-content">keep</div></div>
+    `;
+
+    it.each([".multi-select-pill-remove-button", "svg", "path"])(
+      "lets the native remove handler receive a click on %s",
+      async (selector) => {
+        const { cell, resolveForNote } = setup(pillHtml, { type });
+        const values = ["first", "keep"];
+        const remove = cell.querySelector(".multi-select-pill-remove-button")!;
+        const nativeRemove = vi.fn(() => {
+          values.splice(0, 1);
+          remove.closest(".multi-select-pill")!.remove();
+        });
+        remove.addEventListener("click", nativeRemove);
+        const event = new MouseEvent("click", { button: 0, bubbles: true, cancelable: true });
+
+        cell.querySelector(selector)!.dispatchEvent(event);
+        await vi.dynamicImportSettled();
+
+        expect(nativeRemove).toHaveBeenCalledOnce();
+        expect(values).toEqual(["keep"]);
+        expect(event.defaultPrevented).toBe(false);
+        expect(resolveForNote).not.toHaveBeenCalled();
+        expect(openPicker).not.toHaveBeenCalled();
+        expect(openQuickEdit).not.toHaveBeenCalled();
+      }
+    );
+
+    it.each([".multi-select-pill-remove-button", "svg", "path"])(
+      "preserves native right-clicks on the remove control's %s",
+      async (selector) => {
+        const { cell, resolveForNote } = setup(pillHtml, { type });
+        const nativeMouseDown = vi.fn();
+        const nativeMenu = vi.fn();
+        cell.addEventListener("mousedown", nativeMouseDown);
+        cell.addEventListener("contextmenu", nativeMenu);
+
+        const { down, menu } = rightClick(cell.querySelector(selector)!);
+        await vi.dynamicImportSettled();
+
+        expect(nativeMouseDown).toHaveBeenCalledOnce();
+        expect(nativeMenu).toHaveBeenCalledOnce();
+        expect(down.defaultPrevented).toBe(false);
+        expect(menu.defaultPrevented).toBe(false);
+        expect(resolveForNote).not.toHaveBeenCalled();
+        expect(openPicker).not.toHaveBeenCalled();
+        expect(openQuickEdit).not.toHaveBeenCalled();
+      }
+    );
   });
 
   it.each(["5", ""])(
@@ -227,6 +315,76 @@ describe("BasesDecorator", () => {
     await vi.dynamicImportSettled();
 
     expect(openQuickEdit).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    "date",
+    "number",
+    "text",
+    "url",
+    "list",
+    "select",
+    "multiselect",
+    "link",
+    "multilink",
+  ] as const)(
+    "opens the %s editor when horizontal scrolling unmounts the file-name cell",
+    async (type) => {
+      const { app, file, cell } = setup('<div contenteditable="true">value</div>', { type });
+      const row = cell.closest<HTMLElement>(".bases-tr")!;
+      Object.assign(app.vault, {
+        _: {
+          "config-changed": [
+            {
+              ctx: {
+                viewContainerEl: cell.closest(".bases-view"),
+                view: { rows: [{ el: row, entry: { file } }] },
+              },
+            },
+          ],
+        },
+      });
+      row.querySelector('[data-property="file.name"]')!.remove();
+
+      const { down, menu } = rightClick(cell.firstElementChild as HTMLElement);
+      await vi.dynamicImportSettled();
+
+      expect(down.defaultPrevented).toBe(true);
+      expect(menu.defaultPrevented).toBe(true);
+      if (["select", "multiselect", "link", "multilink"].includes(type)) {
+        expect(openPicker).toHaveBeenCalledOnce();
+        expect(createPicker.mock.calls[0]?.[5]).toBe(file);
+      } else {
+        expect(openQuickEdit).toHaveBeenCalledOnce();
+        expect(createQuickEdit.mock.calls[0]?.[1]).toBe(file);
+      }
+    }
+  );
+
+  it("opens a clicked value chip without a mounted file-name column", async () => {
+    const { app, file, cell } = setup('<span class="multi-select-pill">daily</span>', {
+      type: "select",
+    });
+    const row = cell.closest<HTMLElement>(".bases-tr")!;
+    Object.assign(app.vault, {
+      _: {
+        "config-changed": [
+          {
+            ctx: {
+              viewContainerEl: cell.closest(".bases-view"),
+              view: { rows: [{ el: row, entry: { file } }] },
+            },
+          },
+        ],
+      },
+    });
+    row.querySelector('[data-property="file.name"]')!.remove();
+
+    (cell.firstElementChild as HTMLElement).click();
+    await vi.dynamicImportSettled();
+
+    expect(openPicker).toHaveBeenCalledOnce();
+    expect(createPicker.mock.calls[0]?.[5]).toBe(file);
   });
 
   it.each(["disabled", "no schema", "unknown field"])(
@@ -338,8 +496,8 @@ describe("BasesDecorator", () => {
     expect(openQuickEdit).not.toHaveBeenCalled();
   });
 
-  it("uses the attached document's window for the mousedown gate", async () => {
-    const { cell } = setup('<input type="number">');
+  it("attaches to existing popouts and uses their window for the mousedown gate", async () => {
+    const { cell, workspace } = setup('<input type="number">');
     decorator.detach();
     const frame = document.createElement("iframe");
     document.body.appendChild(frame);
@@ -347,6 +505,9 @@ describe("BasesDecorator", () => {
     const otherWindow = frame.contentWindow!;
     Object.defineProperty(otherDocument.body, "win", { value: otherWindow });
     otherDocument.body.appendChild(cell.closest(".bases-view")!);
+    workspace.iterateAllLeaves.mockImplementation((callback) => {
+      callback({ view: { containerEl: otherDocument.body } });
+    });
     vi.stubGlobal("activeDocument", otherDocument);
     decorator.attach();
     const nativeMouseDown = vi.fn();
@@ -359,26 +520,89 @@ describe("BasesDecorator", () => {
     expect(event.defaultPrevented).toBe(true);
   });
 
-  it("releases an expired save watcher without retaining its cleanup until detach", async () => {
-    const { cell, listeners, offref } = setup("<span>daily</span>", { type: "select" });
+  it("handles a newly opened popout and the main window at the same time", async () => {
+    const { cell, workspaceEvents } = setup('<input type="number">');
+    const popout = createPopout(cell);
+    workspaceEvents.trigger("window-open", { doc: popout.doc }, popout.win);
+
+    expect(popout.cell.win).toBe(popout.win);
+    expect(cell.win).toBe(window);
+    expect(rightClick(popout.cell).menu.defaultPrevented).toBe(true);
+    expect(popout.win.requestAnimationFrame).toHaveBeenCalledOnce();
+    await vi.dynamicImportSettled();
+    expect(openQuickEdit).toHaveBeenCalledOnce();
+    expect(rightClick(cell).menu.defaultPrevented).toBe(true);
+    expect(window.requestAnimationFrame).toHaveBeenCalledOnce();
+    await vi.dynamicImportSettled();
+
+    expect(openQuickEdit).toHaveBeenCalledTimes(2);
+    decorator.detach();
+    expect(rightClick(popout.cell).menu.defaultPrevented).toBe(false);
+    expect(rightClick(cell).menu.defaultPrevented).toBe(false);
+    workspaceEvents.trigger("window-open", { doc: popout.doc }, popout.win);
+    expect(rightClick(popout.cell).menu.defaultPrevented).toBe(false);
+  });
+
+  it("cancels a closed popout's pending modal without disabling the main window", async () => {
+    const { cell, workspaceEvents } = setup('<input type="number">');
+    const popout = createPopout(cell);
+    const frames: FrameRequestCallback[] = [];
+    vi.mocked(popout.win.requestAnimationFrame).mockImplementation((callback) => {
+      frames.push(callback);
+      return 42;
+    });
+    const cancel = vi.spyOn(popout.win, "cancelAnimationFrame");
+    workspaceEvents.trigger("window-open", { doc: popout.doc }, popout.win);
+    rightClick(popout.cell);
+    expect(frames).toHaveLength(1);
+
+    workspaceEvents.trigger("window-close", { doc: popout.doc }, popout.win);
+    expect(cancel).toHaveBeenCalledWith(42);
+    frames[0]?.(0);
+    expect(rightClick(popout.cell).menu.defaultPrevented).toBe(false);
     rightClick(cell);
     await vi.dynamicImportSettled();
-    vi.useFakeTimers();
-    const clearTimeout = vi.spyOn(window, "clearTimeout");
-    try {
-      const onSaved = createPicker.mock.calls[0]?.[6] as (value: unknown) => void;
-      onSaved("daily");
-      expect(listeners.size).toBe(1);
 
-      vi.advanceTimersByTime(3100);
-      expect(listeners.size).toBe(0);
-      expect(offref).toHaveBeenCalledOnce();
-      expect(clearTimeout).toHaveBeenCalledOnce();
-      decorator.detach();
-      expect(clearTimeout).toHaveBeenCalledOnce();
-    } finally {
-      vi.useRealTimers();
-    }
+    expect(openQuickEdit).toHaveBeenCalledOnce();
+  });
+
+  it("does not open a pending imported modal after its popout is closed", async () => {
+    const { cell, workspaceEvents } = setup("<span>daily</span>", { type: "select" });
+    const popout = createPopout(cell);
+    workspaceEvents.trigger("window-open", { doc: popout.doc }, popout.win);
+
+    const click = new MouseEvent("click", { bubbles: true, cancelable: true });
+    popout.cell.firstElementChild!.dispatchEvent(click);
+    expect(click.defaultPrevented).toBe(true);
+    workspaceEvents.trigger("window-close", { doc: popout.doc }, popout.win);
+    await vi.dynamicImportSettled();
+
+    expect(openPicker).not.toHaveBeenCalled();
+  });
+
+  it("preserves a second legitimate save immediately after a picker save", async () => {
+    const { app, cell, file, frontmatter, listeners } = setup("<span>daily</span>", {
+      type: "select",
+    });
+    Object.assign(app, {
+      fileManager: {
+        processFrontMatter: vi.fn((_file: TFile, update: (fm: Record<string, unknown>) => void) => {
+          update(frontmatter);
+          return Promise.resolve();
+        }),
+      },
+    });
+    rightClick(cell);
+    await vi.dynamicImportSettled();
+    const onSaved = createPicker.mock.calls[0]?.[6] as ((value: unknown) => void) | undefined;
+
+    onSaved?.("first");
+    Object.assign(frontmatter, { rating: "first" });
+    for (const listener of listeners.values()) listener(file);
+    Object.assign(frontmatter, { rating: "second" });
+    for (const listener of listeners.values()) listener(file);
+
+    expect(frontmatter.rating).toBe("second");
   });
 
   it.each(["left", "right"])(
@@ -394,22 +618,4 @@ describe("BasesDecorator", () => {
       expect(openPicker).not.toHaveBeenCalled();
     }
   );
-
-  it("cleans up temporary save watchers and rejects save callbacks after detach", async () => {
-    const { cell, listeners, onChanged, offref } = setup("<span>daily</span>", { type: "select" });
-    const clearTimeout = vi.spyOn(window, "clearTimeout");
-    rightClick(cell);
-    await vi.dynamicImportSettled();
-    const onSaved = createPicker.mock.calls[0]?.[6] as (value: unknown) => void;
-
-    onSaved("daily");
-    expect(listeners.size).toBe(1);
-    decorator.detach();
-    expect(offref).toHaveBeenCalledOnce();
-    expect(listeners.size).toBe(0);
-    expect(clearTimeout).toHaveBeenCalled();
-
-    onSaved("another value");
-    expect(onChanged).toHaveBeenCalledOnce();
-  });
 });
