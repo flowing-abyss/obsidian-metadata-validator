@@ -1,5 +1,14 @@
 import { Component, type Workspace } from "obsidian";
 
+/** A node moved between windows can retain its original window's prototype. */
+export function isHtmlElement(node: Node): node is HTMLElement {
+  return (
+    node.nodeType === Node.ELEMENT_NODE &&
+    "namespaceURI" in node &&
+    node.namespaceURI === "http://www.w3.org/1999/xhtml"
+  );
+}
+
 /** Register main/popout document lifecycles with a loaded parent component. */
 export function watchWorkspaceDocuments(
   component: Component,

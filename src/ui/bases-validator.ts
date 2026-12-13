@@ -14,7 +14,7 @@ import type { ValidationEngine } from "../validation/engine";
 import { sanitizeFrontmatter } from "../validation/frontmatter";
 import { resolveBasesFilePath } from "./bases-file";
 import type { showValidatorTooltip as showValidatorTooltipType } from "./validator-tooltip";
-import { watchWorkspaceDocuments } from "./workspace-documents";
+import { isHtmlElement, watchWorkspaceDocuments } from "./workspace-documents";
 
 interface CachedResult {
   fmHash: string;
@@ -91,7 +91,7 @@ export class BasesValidator {
         // A newly mounted Bases view needs one complete pass. Mutations inside an
         // existing view only invalidate the rows whose contents were replaced.
         for (const node of Array.from(m.addedNodes)) {
-          if (!node.instanceOf(HTMLElement)) continue;
+          if (!isHtmlElement(node)) continue;
           if (node.classList.contains("bases-view") || node.querySelector(".bases-view")) {
             this.scheduleFullDecorate();
             return;

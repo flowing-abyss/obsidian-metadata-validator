@@ -29,8 +29,7 @@ export class ContextMenuModal extends Modal {
   private readonly schema: ResolvedSchema;
   private readonly engine: ValidationEngine;
   private readonly getManifestFields:
-    | ((path: string) => Record<string, ManifestField> | undefined)
-    | null;
+    ((path: string) => Record<string, ManifestField> | undefined) | null;
   private readonly openSchemaEditor: ((manifestPath: string) => void) | null;
 
   /** Persist optional-section expand state across refreshes */

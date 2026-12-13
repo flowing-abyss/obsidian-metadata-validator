@@ -103,6 +103,26 @@ describe("PropertyDecorator", () => {
     vi.restoreAllMocks();
   });
 
+  it("decorates late property rows after switching to a popout and back", async () => {
+    const { decorator } = makeDecoratorContext();
+    const popout = document.implementation.createHTMLDocument("Popout");
+    decorator.attach();
+    try {
+      for (const doc of [popout, document]) {
+        vi.stubGlobal("activeDocument", doc);
+        await decorator.decorateAll();
+        const row = doc.body.createDiv({
+          cls: "metadata-property",
+          attr: { "data-property-key": "tags" },
+        });
+        row.createDiv("metadata-property-key");
+        await vi.waitFor(() => expect(row.querySelector("[data-mv-picker]")).not.toBeNull());
+      }
+    } finally {
+      decorator.detach();
+    }
+  });
+
   it("replaces picker button context when the active note changes but the row DOM is reused", async () => {
     const { decorator, setActiveFile } = makeDecoratorContext();
     renderPropertyRow();

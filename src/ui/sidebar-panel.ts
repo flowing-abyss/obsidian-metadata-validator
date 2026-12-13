@@ -43,8 +43,7 @@ export class SidebarPanel extends ItemView {
   private fileName = "";
   private onOpenCallback: (() => void) | null = null;
   private readonly onScanVault:
-    | ((onProgress?: (progress: VaultScanProgress) => void) => Promise<void>)
-    | null;
+    ((onProgress?: (progress: VaultScanProgress) => void) => Promise<void>) | null;
   private readonly onApplyAutoFixes: (() => Promise<void>) | null;
   private vaultScan: VaultScanReport | null = null;
   private isScanningVault = false;

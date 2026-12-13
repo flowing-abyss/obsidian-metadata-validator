@@ -8,6 +8,7 @@ import type { PickerModal as PickerModalType } from "./picker-modal";
 import type { QuickEditModal as QuickEditModalType } from "./quick-edit-modal";
 import type { showValidatorTooltip as showValidatorTooltipType } from "./validator-tooltip";
 import { DescriptionHelp } from "./description-help";
+import { isHtmlElement } from "./workspace-documents";
 
 const PICKER_ATTR = "data-mv-picker";
 const PICKER_CONTEXT_ATTR = "data-mv-picker-context";
@@ -41,6 +42,7 @@ type NormalizedKeyMap = Map<string, string | null>;
 export class PropertyDecorator {
   private readonly descriptions = new DescriptionHelp();
   private observer: MutationObserver | null = null;
+  private observedDocument: Document | null = null;
   private readonly app: App;
   private readonly resolver: SchemaResolver;
   private readonly engine: ValidationEngine;
@@ -81,7 +83,7 @@ export class PropertyDecorator {
       for (const m of mutations) {
         for (const node of Array.from(m.addedNodes)) {
           if (
-            node.instanceOf(HTMLElement) &&
+            isHtmlElement(node) &&
             (node.classList.contains("metadata-property") ||
               node.querySelector(".metadata-property"))
           ) {
@@ -91,7 +93,15 @@ export class PropertyDecorator {
         }
       }
     });
-    this.observer.observe(activeDocument.body, { childList: true, subtree: true });
+    this.observeDocument(activeDocument);
+  }
+
+  /** Follow the active leaf so late property rows are also detected in popouts. */
+  private observeDocument(doc: Document): void {
+    if (!this.observer || this.observedDocument === doc) return;
+    this.observer.disconnect();
+    this.observer.observe(doc.body, { childList: true, subtree: true });
+    this.observedDocument = doc;
   }
 
   detach(): void {
@@ -99,6 +109,7 @@ export class PropertyDecorator {
     this.descriptions.unload();
     this.observer?.disconnect();
     this.observer = null;
+    this.observedDocument = null;
     if (this.debounceTimer) window.clearTimeout(this.debounceTimer);
     this.debounceTimer = null;
     this.clearIcons();
@@ -151,6 +162,7 @@ export class PropertyDecorator {
     const generation = this.generation;
     const revision = ++this.decorationRevision;
     const doc = activeDocument;
+    this.observeDocument(doc);
     if (!this.settings.showInlineErrors) {
       this.lastDecoratedFilePath = null;
       this.clearIcons();

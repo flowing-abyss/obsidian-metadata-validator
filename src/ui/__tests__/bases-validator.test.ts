@@ -120,6 +120,21 @@ describe("BasesValidator", () => {
     vi.useRealTimers();
   });
 
+  it("detects a Bases view moved from another window after the initial scan", async () => {
+    vi.useFakeTimers();
+    renderBasesRow("Notes/proj.md", { status: "draft" });
+    const frame = document.body.appendChild(document.createElement("iframe"));
+    const wrapper = frame.contentDocument!.createElement("div");
+    wrapper.append(document.querySelector(".bases-view")!);
+    const { engine } = makeContext([error]);
+    await vi.runAllTimersAsync();
+    expect(engine.validate).not.toHaveBeenCalled();
+
+    document.body.append(wrapper);
+    await vi.runAllTimersAsync();
+    expect(wrapper.querySelector(".mv-bases-error")).not.toBeNull();
+  });
+
   it("applies mv-bases-error to a cell with an error result", async () => {
     const results: ValidationResult[] = [
       {
