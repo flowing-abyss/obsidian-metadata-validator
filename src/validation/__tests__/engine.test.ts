@@ -101,6 +101,22 @@ const JS_SCHEMA: ResolvedSchema = {
 };
 
 describe("ValidationEngine", () => {
+  it("does not enumerate the vault for empty links or options", async () => {
+    const app = makeApp();
+    const list = vi.spyOn(app.vault, "getMarkdownFiles");
+    const engine = new ValidationEngine(app, { enableJsExecution: false });
+    const schema: ResolvedSchema = {
+      ...LINK_SCHEMA,
+      fields: {
+        author: { type: "link", source: { folder: "No authors/" } },
+        editors: { type: "multilink", source: { folder: "No editors/" } },
+        topics: { type: "select", options: { source: { folder: "No topics/" } } },
+      },
+    };
+    await engine.validate({ path: "A.md" } as TFile, { editors: [], topics: null }, schema);
+    expect(list).not.toHaveBeenCalled();
+  });
+
   it("auto-inserts null for required field that is absent (no error shown)", async () => {
     const app = makeApp();
     const engine = new ValidationEngine(app, { enableJsExecution: false });

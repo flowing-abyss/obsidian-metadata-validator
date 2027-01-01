@@ -17,6 +17,7 @@ export interface DisplayResult {
 /** Properties and Bases can show the same note, even while its check is pending. */
 export class DisplayValidation {
   private readonly entries = new Map<string, DisplayResult>();
+  private readonly referrers = new Map<string, Set<DisplayResult>>();
 
   constructor(
     private readonly app: App,
@@ -64,9 +65,22 @@ export class DisplayValidation {
       }
     }
     const entry = { file, path: file.path, fmHash, schema, results, targets };
+    this.invalidate(file.path);
     this.entries.set(file.path, entry);
-    // Virtual scrolling can visit every file in the vault.
-    if (this.entries.size > 512) this.entries.delete(this.entries.keys().next().value as string);
+    for (const name of targets) {
+      const entries = this.referrers.get(name) ?? new Set<DisplayResult>();
+      entries.add(entry);
+      this.referrers.set(name, entries);
+    }
+    // Virtual scrolling must not evict the open note and its link dependencies.
+    if (this.entries.size > 512) {
+      const active = this.app.workspace.getActiveFile()?.path;
+      for (const oldest of this.entries.keys()) {
+        if (oldest === active) continue;
+        this.invalidate(oldest);
+        break;
+      }
+    }
     return entry;
   }
 
@@ -76,24 +90,42 @@ export class DisplayValidation {
 
   invalidate(path: string, currentHash?: string): void {
     // Cancel a pending display check immediately, before the next scheduled paint.
-    if (currentHash === undefined || this.entries.get(path)?.fmHash !== currentHash)
-      this.entries.delete(path);
+    const entry = this.entries.get(path);
+    if (!entry || entry.fmHash === currentHash) return;
+    this.entries.delete(path);
+    for (const name of entry.targets) {
+      const refs = this.referrers.get(name);
+      refs?.delete(entry);
+      if (!refs?.size) this.referrers.delete(name);
+    }
   }
 
   /** Only revisit cached notes that actually reference the changed target. */
-  invalidateLinksTo(path: string): TFile[] {
-    const name = linkName(path).toLowerCase();
+  invalidateLinksTo(path: string, scriptsOnly = false): TFile[] {
+    if (!this.referrers.size) return [];
+    const refs = this.referrers.get(linkName(path).toLowerCase());
+    if (!refs) return [];
     const affected: TFile[] = [];
-    for (const entry of this.entries.values()) {
-      if (entry.path !== path && entry.targets.has(name)) {
-        affected.push(entry.file);
-        this.entries.delete(entry.path);
-      }
+    for (const entry of refs) {
+      if (entry.path === path) continue;
+      if (
+        scriptsOnly &&
+        !Object.values(entry.schema?.fields ?? {}).some(
+          (field) =>
+            field.validate?.js ||
+            field.source?.js ||
+            (field.options && !Array.isArray(field.options) && field.options.source?.js)
+        )
+      )
+        continue;
+      affected.push(entry.file);
+      this.invalidate(entry.path);
     }
     return affected;
   }
 
   clear(): void {
     this.entries.clear();
+    this.referrers.clear();
   }
 }

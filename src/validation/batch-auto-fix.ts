@@ -71,9 +71,21 @@ export async function applyVaultAutoFixes(
 
     try {
       let file = originalFile;
-      const frontmatter = sanitizeFrontmatter(
-        deps.app.metadataCache.getFileCache(file)?.frontmatter
-      );
+      const cache = deps.app.metadataCache.getFileCache(file);
+      if (!cache) {
+        summary.warnings++;
+        deps.onFileProcessed?.({
+          previousPath,
+          filePath: file.path,
+          status: "warning",
+          autoFixed: 0,
+          errors: 0,
+          warnings: 1,
+          moved: false,
+        });
+        continue;
+      }
+      const frontmatter = sanitizeFrontmatter(cache.frontmatter);
       let schema = deps.resolver.resolveForNote(file, frontmatter);
 
       if (!schema) {

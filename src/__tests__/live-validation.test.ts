@@ -59,16 +59,31 @@ async function setup(settings: Partial<PluginSettings> = {}) {
   const validate = vi.spyOn(ValidationEngine.prototype, "validate");
   const decorate = vi.spyOn(PropertyDecorator.prototype, "decorateAll");
   const plugin = new MetadataValidatorPlugin(app, { id: "metadata-validator" } as PluginManifest);
+  const views = vi.spyOn(plugin, "registerView");
   loaded = plugin;
+  vi.spyOn(plugin, "loadData").mockResolvedValue(settings);
   plugin.load();
   await vi.waitFor(() => expect(ready).toBeDefined());
-  Object.assign(plugin.settings, settings);
   await ready();
   await vi.dynamicImportSettled();
   await vi.advanceTimersByTimeAsync(100);
+  const initialChecks = validate.mock.calls.length;
   validate.mockClear();
   decorate.mockClear();
-  return { app, plugin, a, b, change, active, validate, decorate, panel, content: panel.contentEl };
+  return {
+    views,
+    app,
+    plugin,
+    a,
+    b,
+    change,
+    active,
+    validate,
+    decorate,
+    panel,
+    content: panel.contentEl,
+    initialChecks,
+  };
 }
 
 afterEach(() => {
@@ -80,6 +95,139 @@ afterEach(() => {
 });
 
 describe("live validation in an open note", () => {
+  it.each([true, false])(
+    "restores issues in a newly opened panel without rerunning rules with on open %s",
+    async (enableOnOpen) => {
+      const { app, a, change, views, validate } = await setup({
+        enableOnOpen,
+        enableOnSave: false,
+      });
+      change(a, "invalid");
+      await vi.advanceTimersByTimeAsync(80);
+      validate.mockClear();
+      const create = views.mock.calls.find(([id]) => id === SIDEBAR_PANEL_TYPE)![1];
+      const panel = create(app.workspace.getLeaf(true)) as SidebarPanel;
+      vi.mocked(app.workspace.getLeavesOfType).mockImplementation((type) =>
+        type === SIDEBAR_PANEL_TYPE ? [{ view: panel }] : []
+      );
+      await panel.onOpen();
+      await vi.advanceTimersByTimeAsync(80);
+      expect(panel.contentEl.querySelector(".mv-sidebar-row")).not.toBeNull();
+      expect(validate).not.toHaveBeenCalled();
+      await panel.onClose();
+    }
+  );
+
+  it("keeps the active note linked while scrolling through hundreds of other rows", async () => {
+    const { app, plugin, a } = await setup();
+    const display = plugin["display"];
+    const schema = plugin.resolver.resolveForNote(a, { tags: ["project"] })!;
+    const links = { ...schema, fields: { status: { type: "link" as const } } };
+    vi.mocked(app.metadataCache.getFileCache).mockReturnValueOnce({
+      frontmatter: { status: "[[B]]" },
+    });
+    display.store(a, "A", links, Promise.resolve([]));
+    for (let i = 0; i < 520; i++) {
+      display.store({ path: i + ".md" } as TFile, "{}", null, Promise.resolve([]));
+    }
+    expect(display.has("0.md")).toBe(false);
+    expect(display.invalidateLinksTo("B.md")).toEqual([a]);
+  });
+
+  it("does not copy metadata or queue table updates for unrelated files during indexing", async () => {
+    const { app, b, plugin } = await setup();
+    const read = vi.fn(() => "large field");
+    const update = vi.spyOn(plugin["basesValidator"]!, "scheduleFile");
+    const frontmatter = Object.defineProperty({}, "description", { enumerable: true, get: read });
+    app.metadataCache.trigger("changed", b, "", { frontmatter });
+    expect(read).not.toHaveBeenCalled();
+    expect(update).not.toHaveBeenCalled();
+  });
+
+  it("finds linked rows without scanning unrelated entries and drops obsolete links", async () => {
+    const { app, plugin, a, b } = await setup();
+    const display = plugin["display"];
+    const unrelated = vi.spyOn(display.get(a).targets, "has");
+    const schema = plugin.resolver.resolveForNote(b, { tags: ["project"] })!;
+    const links = { ...schema, fields: { status: { type: "link" as const } } };
+    const store = (value: string) => {
+      vi.mocked(app.metadataCache.getFileCache).mockReturnValueOnce({
+        frontmatter: { status: value },
+      });
+      return display.store(b, value, links, Promise.resolve([]));
+    };
+    store("[[Old]]");
+    store("[[Folder/New|alias]]");
+    expect(display.invalidateLinksTo("Old.md")).toEqual([]);
+    expect(display.invalidateLinksTo("Folder/NEW.md")).toEqual([b]);
+    expect(display.invalidateLinksTo("New.md")).toEqual([]);
+    expect(unrelated).not.toHaveBeenCalled();
+    store("[[Old]]");
+    display.clear();
+    expect(display.invalidateLinksTo("Old.md")).toEqual([]);
+  });
+
+  it("does not mistake background indexing for a save but checks a real file edit", async () => {
+    const { app, plugin, b, change } = await setup();
+    const run = vi.spyOn(plugin, "validateAndUpdate");
+    change(b, "open");
+    await vi.advanceTimersByTimeAsync(1200);
+    expect(run).not.toHaveBeenCalled();
+    app.vault.trigger("modify", b);
+    change(b, "bad");
+    await vi.advanceTimersByTimeAsync(1200);
+    expect(run).toHaveBeenCalledExactlyOnceWith(b);
+  });
+
+  it("never resolves a path rule for a manual check while the file is unindexed", async () => {
+    const { plugin, app } = await setup();
+    vi.mocked(app.metadataCache.getFileCache).mockReturnValue(null);
+    const resolve = vi.spyOn(plugin.resolver, "resolveForNote");
+    await plugin.commands__.get("validate-current-note")!.callback!();
+    expect(resolve).not.toHaveBeenCalled();
+  });
+
+  it("waits for the first cache entry before applying open fixes even with save disabled", async () => {
+    const { plugin, app, b, active, change } = await setup({ enableOnSave: false });
+    const full = vi.spyOn(plugin, "validateAndUpdate");
+    const indexed = app.metadataCache.getFileCache;
+    const normal = vi.mocked(indexed).getMockImplementation()!;
+    vi.mocked(indexed).mockImplementation((file) => (file === b ? null : normal(file)));
+    active.mockReturnValue(b);
+    app.workspace.trigger("file-open", b);
+    await vi.advanceTimersByTimeAsync(80);
+    expect(full).not.toHaveBeenCalled();
+    vi.mocked(indexed).mockImplementation(normal);
+    change(b, "open");
+    await vi.advanceTimersByTimeAsync(1200);
+    expect(full).toHaveBeenCalledExactlyOnceWith(b);
+  });
+
+  it("keeps actions disabled in restored panels until the schema cache is ready", async () => {
+    const { app } = await setup();
+    const panel = new SidebarPanel(app.workspace.getLeaf(true), undefined, vi.fn(), vi.fn(), false);
+    await panel.onOpen();
+    const buttons = () => panel.contentEl.querySelectorAll("button:disabled");
+    expect(buttons()).toHaveLength(3);
+    panel.markReady();
+    expect(buttons()).toHaveLength(1);
+    await panel.onClose();
+  });
+
+  it.each([true, false])(
+    "checks a restored and a newly opened note once with on open %s",
+    async (enableOnOpen) => {
+      const { initialChecks, app, b, active, validate } = await setup({ enableOnOpen });
+      expect(initialChecks).toBe(1);
+      active.mockReturnValue(b);
+      app.workspace.trigger("active-leaf-change", null);
+      app.workspace.trigger("file-open", b);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(validate).toHaveBeenCalledOnce();
+      expect(document.querySelector("[data-mv-picker]")).not.toBeNull();
+    }
+  );
+
   it("finishes a vault scan when Obsidian stops sending animation frames", async () => {
     const { plugin } = await setup();
     vi.spyOn(window, "requestAnimationFrame").mockReturnValue(42);
@@ -132,6 +280,78 @@ describe("live validation in an open note", () => {
     await vi.advanceTimersByTimeAsync(1200);
     expect(content.querySelector(".mv-sidebar-filename")?.textContent).toBe("A");
     expect(decorate).not.toHaveBeenCalled();
+  });
+
+  it("skips link invalidation and Bases work on a body save but notices inline tags", async () => {
+    const { plugin, a, change, app } = await setup();
+    const refresh = vi.spyOn(plugin["display"], "invalidateLinksTo");
+    const flush = vi.spyOn(plugin["basesValidator"]!, "scheduleFile");
+    change(a, "open");
+    await vi.advanceTimersByTimeAsync(1200);
+    expect(refresh).not.toHaveBeenCalled();
+    expect(flush).not.toHaveBeenCalled();
+    app.metadataCache.trigger("changed", a, "", {
+      ...app.metadataCache.getFileCache(a),
+      tags: [{ tag: "#target" }],
+    });
+    expect(refresh).toHaveBeenCalledOnce();
+  });
+
+  it("keeps script sources that read a linked note body current", async () => {
+    const { plugin, app, a, b, change, content } = await setup({
+      enableOnSave: false,
+      enableJsExecution: true,
+    });
+    await app.vault.modify(
+      app.vault.getFileByPath(schemaPath)!,
+      manifest.replace(
+        /type: select[^]*?\n---/,
+        'type: link\n    source:\n      js: "return app.testOptions;"\n---'
+      )
+    );
+    vi.spyOn(app.metadataCache, "getFirstLinkpathDest").mockReturnValue(b);
+    Object.assign(app, { testOptions: ["B"] });
+    change(a, "[[B]]");
+    change(b, "closed");
+    await vi.advanceTimersByTimeAsync(100);
+    expect(content.querySelector(".mv-sidebar-row")).toBeNull();
+    Object.assign(app, { testOptions: [] });
+    change(b, "closed");
+    await vi.advanceTimersByTimeAsync(100);
+    expect(content.textContent).toContain("not in allowed source");
+    expect(plugin.settings.enableJsExecution).toBe(true);
+  });
+
+  it("ignores CodeMirror line churn but detects an embedded Base and recycled rows", async () => {
+    const { a, change, validate, decorate } = await setup({ enableOnSave: false });
+    const editor = document.body.createDiv("cm-content");
+    const line = document.createElement("div");
+    line.className = "cm-line";
+    line.createSpan({ text: "Body" });
+    const lookup = vi.spyOn(line, "querySelector");
+    const rows = vi.spyOn(line, "querySelectorAll");
+    editor.append(line);
+    await vi.advanceTimersByTimeAsync(80);
+    expect(lookup).not.toHaveBeenCalled();
+    expect(rows).not.toHaveBeenCalled();
+    expect(validate).not.toHaveBeenCalled();
+    expect(decorate).not.toHaveBeenCalled();
+
+    change(a, "bad");
+    await vi.advanceTimersByTimeAsync(80);
+    editor.insertAdjacentHTML(
+      "beforeend",
+      `
+      <div class="cm-embed-block"><div class="bases-view"><div class="bases-tr">
+        <div class="bases-td" data-property="file.name"><a data-href="A.md">A</a></div>
+        <div class="bases-td" data-property="note.status">bad</div>
+      </div></div></div>`
+    );
+    await vi.advanceTimersByTimeAsync(80);
+    expect(editor.querySelector(".mv-bases-error")).not.toBeNull();
+    editor.querySelector("a")!.setAttribute("data-href", "B.md");
+    await vi.advanceTimersByTimeAsync(80);
+    expect(editor.querySelector(".mv-bases-error")).toBeNull();
   });
 
   it("skips a body edit and validates only the final save in a burst", async () => {

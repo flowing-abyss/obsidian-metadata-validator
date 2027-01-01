@@ -46,47 +46,71 @@ export class BasesValidator {
       this.observeDocument(doc, scope);
       this.scheduleFullDecorate();
     });
-    component.registerEvent(
-      this.app.metadataCache.on("changed", (file: TFile) => {
-        if (file.extension === "md") this.scheduleFile(file.path);
-      })
-    );
   }
 
   private observeDocument(doc: Document, scope: Component): void {
+    // A scroll replaces many CodeMirror lines in one batch. Only a new embedded
+    // table matters here. Mutations *inside* a table still take the row path.
+    const embedded = new WeakMap<Element, Set<Element>>();
+    for (const view of doc.getElementsByClassName("bases-view")) {
+      const editor = view.closest(".cm-content");
+      if (!editor) continue;
+      const views = embedded.get(editor) ?? new Set<Element>();
+      views.add(view);
+      embedded.set(editor, views);
+    }
     const observer = new MutationObserver((mutations) => {
+      const editors = new Set<Element>();
+      const affectedRows = new Set<HTMLElement>();
       for (const m of mutations) {
-        // Attribute changes on elements inside a bases-view catch virtual-scroll
-        // row reuse (Bases changes data-href in-place rather than removing nodes).
-        if (m.type === "attributes") {
-          const row = (m.target as HTMLElement).closest?.<HTMLElement>(".bases-view .bases-tr");
-          if (row) this.scheduleRows([row]);
+        if (!isHtmlElement(m.target) || !m.target.isConnected || editors.has(m.target)) continue;
+        const parent = m.target.parentElement;
+        if (parent && editors.has(parent) && m.target.classList.contains("cm-line")) continue;
+        const root = m.target.classList.contains("cm-content")
+          ? m.target
+          : parent?.classList.contains("cm-content") && m.target.classList.contains("cm-line")
+            ? parent
+            : m.target.closest(".bases-view, .cm-content");
+        if (root?.classList.contains("cm-content")) {
+          if (m.type === "childList") editors.add(root);
           continue;
         }
-
-        const affectedRows = new Set<HTMLElement>();
-        const targetRow = (m.target as HTMLElement).closest?.<HTMLElement>(".bases-view .bases-tr");
-        if (targetRow) affectedRows.add(targetRow);
-
-        // A newly mounted Bases view needs one complete pass. Mutations inside an
-        // existing view only invalidate the rows whose contents were replaced.
-        for (const node of Array.from(m.addedNodes)) {
+        if (root) {
+          const row = m.target.closest<HTMLElement>(".bases-tr");
+          if (row) affectedRows.add(row);
+        }
+        if (m.type !== "childList") continue;
+        for (const node of m.addedNodes) {
           if (!isHtmlElement(node)) continue;
-          if (node.classList.contains("bases-view") || node.querySelector(".bases-view")) {
+          if (
+            node.classList.contains("bases-view") ||
+            (node.firstElementChild && node.querySelector(".bases-view"))
+          ) {
             this.scheduleFullDecorate();
             return;
           }
-
-          const closestRow = node.closest<HTMLElement>(".bases-view .bases-tr");
-          if (closestRow) affectedRows.add(closestRow);
-          if (node.matches(".bases-tr") && node.closest(".bases-view")) affectedRows.add(node);
-          node
-            .querySelectorAll<HTMLElement>(".bases-tr")
-            .forEach((row) => row.closest(".bases-view") && affectedRows.add(row));
+          if (!root) continue;
+          if (node.classList.contains("bases-tr")) affectedRows.add(node);
+          if (node.firstElementChild)
+            node.querySelectorAll<HTMLElement>(".bases-tr").forEach((row) => affectedRows.add(row));
         }
-
-        if (affectedRows.size > 0) this.scheduleRows(affectedRows);
       }
+      for (const editor of editors) {
+        const previous = embedded.get(editor);
+        const views = editor.getElementsByClassName("bases-view");
+        if (!views.length) {
+          if (previous) embedded.delete(editor);
+          continue;
+        }
+        embedded.set(editor, new Set(views));
+        for (const view of views) {
+          if (!previous?.has(view)) {
+            this.scheduleFullDecorate();
+            return;
+          }
+        }
+      }
+      if (affectedRows.size) this.scheduleRows(affectedRows);
     });
     observer.observe(doc.body, {
       childList: true,

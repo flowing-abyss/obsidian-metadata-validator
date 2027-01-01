@@ -61,20 +61,26 @@ export class PropertyDecorator {
     this.descriptions.load();
     this.observer = new MutationObserver((mutations) => {
       this.pruneTooltip();
+      if (!this.settings.showInlineErrors) return;
       for (const m of mutations) {
+        // CodeMirror virtualizes its lines. Properties are siblings of its content.
         if (
-          m.type === "attributes" &&
-          isHtmlElement(m.target) &&
-          m.target.matches(".metadata-property")
-        ) {
+          !isHtmlElement(m.target) ||
+          !m.target.isConnected ||
+          m.target.classList.contains("cm-line") ||
+          m.target.classList.contains("cm-content") ||
+          m.target.closest(".cm-content, .bases-view")
+        )
+          continue;
+        if (m.type === "attributes" && m.target.matches(".metadata-property")) {
           this.schedule();
           return;
         }
-        for (const node of Array.from(m.addedNodes)) {
+        for (const node of m.addedNodes) {
           if (
             isHtmlElement(node) &&
             (node.matches(".metadata-property, .metadata-property-key") ||
-              node.querySelector(".metadata-property"))
+              (node.firstElementChild && node.querySelector(".metadata-property")))
           ) {
             this.schedule();
             return;
@@ -163,6 +169,13 @@ export class PropertyDecorator {
   }
 
   schedule(): void {
+    if (
+      this.lastDecoratedFilePath &&
+      this.lastDecoratedFilePath !== this.app.workspace.getActiveFile()?.path
+    ) {
+      this.lastDecoratedFilePath = null;
+      this.clearIcons();
+    }
     if (this.debounceTimer === null) {
       this.debounceTimer = window.setTimeout(() => this.decorateNow(), 16);
     }

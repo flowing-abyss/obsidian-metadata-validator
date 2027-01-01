@@ -13,6 +13,20 @@ function makeApp(files: Record<string, string>): App {
 }
 
 describe("ManifestCache", () => {
+  it("looks up the schema folder without listing notes across the vault", async () => {
+    const app = makeApp({
+      "schemas/one/two/manifest.md": "---\nname: nested\n---",
+      "other/manifest.md": "unrelated",
+    });
+    const list = vi.spyOn(app.vault, "getMarkdownFiles");
+    const cache = new ManifestCache(app, "schemas");
+    await cache.load();
+    expect(cache.getAll().map((m) => m.data.name)).toEqual(["nested"]);
+    await new ManifestCache(app, "missing").load();
+    expect(list).not.toHaveBeenCalled();
+    expect(app.vault.cachedRead).toHaveBeenCalledOnce();
+  });
+
   it("loads all manifest.md files under the schemas root", async () => {
     const app = makeApp({
       "schemas/base/manifest.md": "---\nname: base\n---",

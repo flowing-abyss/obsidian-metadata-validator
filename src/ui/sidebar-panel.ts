@@ -42,7 +42,7 @@ export class SidebarPanel extends ItemView {
   private results: ValidationResult[] = [];
   private fileName = "";
   private currentNote: HTMLElement | null = null;
-  private onOpenCallback: (() => void) | null = null;
+  private readonly onOpenCallback: ((panel: SidebarPanel) => void) | null;
   private readonly onScanVault:
     ((onProgress?: (progress: VaultScanProgress) => void) => Promise<void>) | null;
   private readonly onApplyAutoFixes: (() => Promise<void>) | null;
@@ -53,9 +53,10 @@ export class SidebarPanel extends ItemView {
 
   constructor(
     leaf: WorkspaceLeaf,
-    onOpenCallback?: () => void,
+    onOpenCallback?: (panel: SidebarPanel) => void,
     onScanVault?: (onProgress?: (progress: VaultScanProgress) => void) => Promise<void>,
-    onApplyAutoFixes?: () => Promise<void>
+    onApplyAutoFixes?: () => Promise<void>,
+    private ready = true
   ) {
     super(leaf);
     this.onOpenCallback = onOpenCallback ?? null;
@@ -75,8 +76,13 @@ export class SidebarPanel extends ItemView {
 
   async onOpen(): Promise<void> {
     this.render();
-    // Trigger validation of the currently active file so the panel isn't empty on open
-    this.onOpenCallback?.();
+    this.onOpenCallback?.(this);
+  }
+
+  markReady(): void {
+    if (this.ready) return;
+    this.ready = true;
+    if (this.currentNote) this.render();
   }
 
   update(fileName: string, results: ValidationResult[]): void {
@@ -118,7 +124,8 @@ export class SidebarPanel extends ItemView {
       text: this.isScanningVault ? "Scanning..." : "Scan vault",
       cls: `mv-sidebar-action-btn mv-scan-btn${this.isScanningVault ? " is-scanning" : ""}`,
     });
-    scanBtn.disabled = this.isScanningVault || this.isApplyingAutoFixes || !this.onScanVault;
+    scanBtn.disabled =
+      !this.ready || this.isScanningVault || this.isApplyingAutoFixes || !this.onScanVault;
     scanBtn.addEventListener("click", () => {
       void this.runScanVault();
     });
@@ -128,7 +135,7 @@ export class SidebarPanel extends ItemView {
       cls: "mv-sidebar-action-btn mv-autofix-btn",
     });
     autoFixBtn.disabled =
-      this.isScanningVault || this.isApplyingAutoFixes || !this.onApplyAutoFixes;
+      !this.ready || this.isScanningVault || this.isApplyingAutoFixes || !this.onApplyAutoFixes;
     autoFixBtn.addEventListener("click", () => {
       void this.runApplyAutoFixes();
     });

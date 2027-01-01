@@ -1,4 +1,12 @@
-import { Menu, Notice, Plugin, TAbstractFile, TFile, WorkspaceLeaf } from "obsidian";
+import {
+  type CachedMetadata,
+  Menu,
+  Notice,
+  Plugin,
+  TAbstractFile,
+  TFile,
+  WorkspaceLeaf,
+} from "obsidian";
 import { ManifestCache } from "./manifest/cache";
 import { SchemaResolver } from "./schema/resolver";
 import { DEFAULT_SETTINGS, MetadataValidatorSettingTab, type PluginSettings } from "./settings";
@@ -58,6 +66,8 @@ export default class MetadataValidatorPlugin extends Plugin {
   private readonly selfWrites = new SelfWrites();
   /** Frontmatter hash at the last validation, so a body-only edit is not validated again */
   private readonly lastValidatedHash = new Map<string, string>();
+  private readonly observed = new WeakMap<TFile, { path: string; hash: string; tags: string }>();
+  private readonly edited = new WeakSet<TFile>();
   private validations = new WeakMap<TFile, symbol>();
   private schemaRevision = 0;
   private reloadId = 0;
@@ -66,15 +76,49 @@ export default class MetadataValidatorPlugin extends Plugin {
   private lastUiYield = 0;
   /** Invalidates startup continuations when this plugin is unloaded or loaded again. */
   private loadGeneration = 0;
+  private initialized = false;
+  private waitingForCache: TFile | null = null;
 
   async onload(): Promise<void> {
     const generation = ++this.loadGeneration;
+    // Obsidian needs the view type while restoring the previous workspace.
+    this.registerView(
+      SIDEBAR_PANEL_TYPE,
+      (leaf) =>
+        new SidebarPanel(
+          leaf,
+          (panel) => void this.populatePanel(panel),
+          async (onProgress) => {
+            const report = await this.scanVaultForSidebar(onProgress);
+            this.getSidebarPanel()?.showVaultScan(report);
+          },
+          () => this.applyAutoFixesAcrossVault(),
+          this.initialized
+        )
+    );
+
+    // A hot reload may already have a workspace. During startup let Obsidian
+    // finish loading before reading settings, walking schemas or touching the DOM.
+    if (this.app.workspace.layoutReady) return this.initialize(generation);
+    this.app.workspace.onLayoutReady(() =>
+      this.initialize(generation).catch((error: unknown) => {
+        if (generation !== this.loadGeneration) return;
+        console.error("[MetadataValidator] Could not initialize", error);
+        new Notice("Metadata validation could not start. Check the developer console.");
+      })
+    );
+  }
+
+  private async initialize(generation: number): Promise<void> {
+    if (generation !== this.loadGeneration) return;
     await this.loadSettings();
     if (generation !== this.loadGeneration) return;
 
-    // Initialize all layers — but don't load vault files yet (vault not ready)
     this.cache = new ManifestCache(this.app, this.settings.schemasRoot);
+    await this.cache.load();
+    if (generation !== this.loadGeneration) return;
     this.resolver = new SchemaResolver(this.cache);
+    this.resolver.rebuild();
     this.engine = new ValidationEngine(this.app, this.settings);
     this.cssInjector = new CssInjector(this.settings);
     this.display = new DisplayValidation(this.app, this.resolver, this.engine);
@@ -118,27 +162,6 @@ export default class MetadataValidatorPlugin extends Plugin {
     // Apply CSS overrides immediately (no vault needed)
     this.cssInjector.update();
 
-    // Register sidebar view type — pass callbacks so the panel validates immediately on open
-    // and supports scanning the entire vault
-    this.registerView(
-      SIDEBAR_PANEL_TYPE,
-      (leaf) =>
-        new SidebarPanel(
-          leaf,
-          () => {
-            const file = this.app.workspace.getActiveFile();
-            if (file?.extension === "md") void this.validateAndUpdate(file);
-          },
-          async (onProgress) => {
-            const report = await this.scanVaultForSidebar(onProgress);
-            this.getSidebarPanel()?.showVaultScan(report);
-          },
-          async () => {
-            await this.applyAutoFixesAcrossVault();
-          }
-        )
-    );
-
     // Register settings tab
     this.settingTab = new MetadataValidatorSettingTab(this.app, this);
     this.addSettingTab(this.settingTab);
@@ -149,7 +172,12 @@ export default class MetadataValidatorPlugin extends Plugin {
       name: "Validate current note",
       callback: async () => {
         const file = this.app.workspace.getActiveFile();
-        if (file) await this.validateAndUpdate(file);
+        if (!file || !this.isNote(file)) return;
+        if (!this.app.metadataCache.getFileCache(file)) {
+          new Notice("Obsidian is still indexing this note. Try again shortly.");
+          return;
+        }
+        await this.validateAndUpdate(file);
       },
     });
 
@@ -201,293 +229,183 @@ export default class MetadataValidatorPlugin extends Plugin {
     });
     registerKeyboardPropertiesCommand(this, this.resolver, () => this.settings.enableJsExecution);
 
-    // === CRITICAL: wait for vault to be fully indexed before loading schemas ===
-    this.app.workspace.onLayoutReady(async () => {
-      if (generation !== this.loadGeneration) return;
-      // Load schemas from vault
-      await this.cache.load();
-      if (generation !== this.loadGeneration) return;
-      this.resolver.rebuild();
+    await this.attachWorkspace(generation);
+  }
 
-      // Start DOM decoration
-      this.decorator.attach();
+  private async attachWorkspace(generation: number): Promise<void> {
+    this.initialized = true;
+    for (const leaf of this.app.workspace.getLeavesOfType(SIDEBAR_PANEL_TYPE)) {
+      if (leaf.view instanceof SidebarPanel) leaf.view.markReady();
+    }
 
-      this.registerEvent(
-        this.app.vault.on("modify", (file) => {
-          if (file instanceof TFile && this.isSchemaFile(file)) void this.refreshSchema(file);
-        })
-      );
+    // Start DOM decoration
+    this.decorator.attach();
 
-      this.registerEvent(
-        this.app.metadataCache.on("changed", (file, _data, cache) => {
-          if (!this.isNote(file)) return;
-          const hash = JSON.stringify(sanitizeFrontmatter(cache.frontmatter));
-          this.display.invalidate(file.path, hash);
-          const ownWrite = this.selfWrites.consume(file, hash);
-          if (this.batchRunning) return;
+    this.registerEvent(
+      this.app.vault.on("modify", (file) => {
+        if (!(file instanceof TFile)) return;
+        if (this.isSchemaFile(file)) void this.refreshSchema(file);
+        else if (this.isNote(file)) this.edited.add(file);
+      })
+    );
 
+    this.registerEvent(
+      this.app.metadataCache.on("changed", (file, _data, cache) => {
+        if (!this.isNote(file)) return;
+        // The metadata cache also emits "changed" while indexing existing files.
+        // Only a vault edit or a previously observed note can be an actual save.
+        const saved = this.edited.delete(file) || this.observed.has(file);
+        const opening = this.waitingForCache === file;
+        if (
+          !saved &&
+          !opening &&
+          !this.display.has(file.path) &&
+          this.app.workspace.getActiveFile() !== file
+        ) {
+          // A newly indexed target can affect visible links. Avoid retaining a
+          // copy of every other note's frontmatter for the life of the vault.
           bumpSourceRevision();
           this.refreshLinkTargets(file.path);
-          if (ownWrite) this.lastValidatedHash.set(file.path, hash);
-          else if (this.lastValidatedHash.get(file.path) !== hash && this.settings.enableOnSave) {
-            this.changeScheduler.schedule(file);
+          return;
+        }
+        const hash = JSON.stringify(sanitizeFrontmatter(cache.frontmatter));
+        const ownWrite = this.selfWrites.consume(file, hash);
+        const changed = this.recordMetadata(file, cache, hash);
+        if (opening) this.waitingForCache = null;
+        if (!changed && !ownWrite && !opening) {
+          // Custom scripts can use the note body even when Properties did not change.
+          if (this.settings.enableJsExecution) {
+            bumpSourceRevision();
+            this.refreshLinkTargets(file.path, true);
           }
-          // Native Properties can update the value without replacing its DOM node.
-          if (this.app.workspace.getActiveFile() === file && !this.decorator.matches(file, hash)) {
-            this.decorator.schedule();
+          return;
+        }
+        this.display.invalidate(file.path, opening ? undefined : hash);
+        if (this.batchRunning) return;
+
+        bumpSourceRevision();
+        this.refreshLinkTargets(file.path);
+        this.basesValidator?.scheduleFile(file.path);
+        if (opening && this.app.workspace.getActiveFile() === file) {
+          void this.openNote(file);
+          return;
+        }
+        if (ownWrite) this.lastValidatedHash.set(file.path, hash);
+        else if (
+          saved &&
+          this.settings.enableOnSave &&
+          this.lastValidatedHash.get(file.path) !== hash
+        ) {
+          this.changeScheduler.schedule(file);
+        }
+        // Native Properties can update the value without replacing its DOM node.
+        if (this.app.workspace.getActiveFile() === file && !this.decorator.matches(file, hash)) {
+          this.decorator.schedule();
+        }
+      })
+    );
+
+    this.registerEvent(
+      this.app.vault.on("delete", (file) => {
+        bumpSourceRevision();
+        this.refreshLinkTargets(file.path);
+        this.forgetPath(file.path);
+        if (file instanceof TFile) {
+          this.validations.delete(file);
+          if (this.isSchemaFile(file)) {
+            this.cache.delete(file.path);
+            this.schemasChanged();
           }
-        })
-      );
+        }
+      })
+    );
 
-      this.registerEvent(
-        this.app.vault.on("delete", (file) => {
-          bumpSourceRevision();
-          this.refreshLinkTargets(file.path);
-          this.forgetPath(file.path);
-          if (file instanceof TFile) {
-            this.validations.delete(file);
-            if (this.isSchemaFile(file)) {
-              this.cache.delete(file.path);
-              this.schemasChanged();
-            }
-          }
-        })
-      );
+    this.registerEvent(
+      this.app.vault.on("rename", (file, oldPath) => {
+        bumpSourceRevision();
+        this.refreshLinkTargets(oldPath);
+        this.refreshLinkTargets(file.path);
+        this.forgetPath(oldPath);
+        if (!(file instanceof TFile)) return;
+        const wasSchema = this.cache.isSchemaPath(oldPath);
+        if (wasSchema) this.cache.delete(oldPath);
+        if (this.isSchemaFile(file)) void this.refreshSchema(file);
+        else if (wasSchema) this.schemasChanged();
+        else if (this.app.workspace.getActiveFile() === file) this.decorator.decorateNow();
+      })
+    );
 
-      this.registerEvent(
-        this.app.vault.on("rename", (file, oldPath) => {
-          bumpSourceRevision();
-          this.refreshLinkTargets(oldPath);
-          this.refreshLinkTargets(file.path);
-          this.forgetPath(oldPath);
-          if (!(file instanceof TFile)) return;
-          const wasSchema = this.cache.isSchemaPath(oldPath);
-          if (wasSchema) this.cache.delete(oldPath);
-          if (this.isSchemaFile(file)) void this.refreshSchema(file);
-          else if (wasSchema) this.schemasChanged();
-          else if (this.app.workspace.getActiveFile() === file) this.decorator.decorateNow();
-        })
-      );
+    this.registerEvent(
+      this.app.vault.on("create", (file) => {
+        bumpSourceRevision();
+        this.refreshLinkTargets(file.path);
+        if (!(file instanceof TFile)) return;
+        if (this.isSchemaFile(file)) void this.refreshSchema(file);
+        else if (this.isNote(file)) this.edited.add(file);
+      })
+    );
 
-      this.registerEvent(
-        this.app.vault.on("create", (file) => {
-          bumpSourceRevision();
-          this.refreshLinkTargets(file.path);
-          if (file instanceof TFile && this.isSchemaFile(file)) void this.refreshSchema(file);
-        })
-      );
-
-      this.registerEvent(
-        this.app.workspace.on("file-open", async (file: TFile | null) => {
-          if (!file || file.extension !== "md") {
-            this.decorator.decorateNow();
-            this.updateSidebarPanel("", []);
-            return;
-          }
-          // Decorate immediately — no debounce — so icons appear on first paint
+    this.registerEvent(
+      this.app.workspace.on("file-open", async (file: TFile | null) => {
+        if (!file || file.extension !== "md") {
+          this.waitingForCache = null;
           this.decorator.decorateNow();
-          if (this.settings.enableOnOpen) {
-            await this.validateAndUpdate(file);
-          }
-        })
-      );
+          this.updateSidebarPanel("", []);
+          return;
+        }
+        await this.openNote(file);
+      })
+    );
 
-      this.registerEvent(
-        this.app.workspace.on("active-leaf-change", () => {
-          // Also trigger when switching panes/tabs without a full file-open
-          this.decorator.decorateNow();
-          this.basesValidator?.decorateNow();
-        })
-      );
+    this.registerEvent(
+      this.app.workspace.on("active-leaf-change", () => {
+        // Also trigger when switching panes/tabs without a full file-open
+        this.decorator.schedule();
+        this.basesValidator?.decorateNow();
+      })
+    );
 
-      // Context menu
-      this.registerEvent(
-        this.app.workspace.on("file-menu", (menu: Menu, file: TAbstractFile, source: string) => {
-          // editor-menu fires alongside file-menu in editor context — skip to avoid duplicates.
-          // In non-editor views (Bases, file explorer), editor-menu never fires, so we must not skip.
-          // Exception: links inside embedded Bases views (![[*.base]]) set _contextMenuFromBases — we
-          // must handle them here because editor-menu either doesn't fire or targets the wrong file.
-          if (source === "editor") return;
-          const fromBases = this._contextMenuFromBases;
-          this._contextMenuFromBases = false;
-          if (
-            source === "link-context-menu" &&
-            this.app.workspace.activeEditor != null &&
-            !fromBases
-          )
-            return;
+    // Context menu
+    this.registerEvent(
+      this.app.workspace.on("file-menu", (menu: Menu, file: TAbstractFile, source: string) => {
+        // editor-menu fires alongside file-menu in editor context — skip to avoid duplicates.
+        // In non-editor views (Bases, file explorer), editor-menu never fires, so we must not skip.
+        // Exception: links inside embedded Bases views (![[*.base]]) set _contextMenuFromBases — we
+        // must handle them here because editor-menu either doesn't fire or targets the wrong file.
+        if (source === "editor") return;
+        const fromBases = this._contextMenuFromBases;
+        this._contextMenuFromBases = false;
+        if (source === "link-context-menu" && this.app.workspace.activeEditor != null && !fromBases)
+          return;
 
-          // On manifest.md files — offer schema editor
-          if (file instanceof TFile && file.basename === "manifest" && file.extension === "md") {
-            menu.addItem((item) =>
-              item
-                .setTitle("Edit schema")
-                .setIcon("settings-2")
-                .onClick(() => void this.openSchemaEditor(file.path))
-            );
-            return;
-          }
-
-          if (!(file instanceof TFile) || file.extension !== "md") return;
-
+        // On manifest.md files — offer schema editor
+        if (file instanceof TFile && file.basename === "manifest" && file.extension === "md") {
           menu.addItem((item) =>
             item
-              .setTitle("Edit properties")
-              .setIcon("pencil")
-              .onClick(() => {
-                const fm = this.app.metadataCache.getFileCache(file)?.frontmatter;
-                const schema = this.resolver.resolveForNote(file, fm ?? {});
-                if (!schema) {
-                  new Notice("No schema matches this note.");
-                  return;
-                }
-                const getFields = (p: string) => this.cache.getByPath(p)?.data.fields;
-                new ContextMenuModal(
-                  this.app,
-                  file,
-                  schema,
-                  getFields,
-                  (p) => void this.openSchemaEditor(p),
-                  this.settings.enableJsExecution,
-                  this
-                ).open();
-              })
+              .setTitle("Edit schema")
+              .setIcon("settings-2")
+              .onClick(() => void this.openSchemaEditor(file.path))
           );
+          return;
+        }
 
-          // "Edit schema" only when there's a schema to edit
-          const fmForSchema = this.app.metadataCache.getFileCache(file)?.frontmatter;
-          const schemaForMenu = this.resolver.resolveForNote(file, fmForSchema ?? {});
-          if (schemaForMenu) {
-            menu.addItem((item) =>
-              item
-                .setTitle("Edit schema")
-                .setIcon("settings-2")
-                .onClick(() => void this.openSchemaEditor(schemaForMenu.manifestPath))
-            );
-          }
-        })
-      );
+        if (!(file instanceof TFile) || file.extension !== "md") return;
 
-      // Capture right-clicked wikilink target *before* editor-menu fires
-      this.registerDomEvent(
-        activeDocument,
-        "contextmenu",
-        (e: MouseEvent) => {
-          this._contextMenuLinkTarget = null;
-          this._contextMenuFromBases = false;
-          const el = e.target as HTMLElement | null;
-
-          // Internal links rendered inside embedded Bases views (![[*.base]])
-          const basesLinkEl = el?.closest<HTMLElement>(
-            ".internal-link[data-link-path], .internal-link[data-href]"
-          );
-          if (basesLinkEl?.closest(".bases-view")) {
-            const href =
-              basesLinkEl.getAttribute("data-link-path") ?? basesLinkEl.getAttribute("data-href");
-            if (href) {
-              const basesFile = this.app.vault.getAbstractFileByPath(href);
-              if (basesFile instanceof TFile) {
-                this._contextMenuLinkTarget = basesFile;
-                this._contextMenuFromBases = true;
-              }
-            }
-            return;
-          }
-
-          // CodeMirror wraps wikilink parts in .cm-hmd-internal-link spans
-          const linkSpan = el?.closest<HTMLElement>(".cm-hmd-internal-link");
-          if (!linkSpan) return;
-
-          const activeFile = this.app.workspace.getActiveFile();
-          if (!activeFile) return;
-
-          // Collect all sibling spans of the same link group to build the full link text
-          const parent = linkSpan.parentElement;
-          if (!parent) return;
-          const spans = Array.from(parent.querySelectorAll<HTMLElement>(".cm-hmd-internal-link"));
-          const linkText = (
-            spans
-              .map((s) => s.textContent ?? "")
-              .join("")
-              .split("|")[0] ?? ""
-          ).trim();
-          if (!linkText) return;
-
-          const resolved = this.app.metadataCache.getFirstLinkpathDest(linkText, activeFile.path);
-          if (resolved instanceof TFile) this._contextMenuLinkTarget = resolved;
-        },
-        { capture: true }
-      );
-
-      // Editor right-click context menu
-      this.registerEvent(
-        this.app.workspace.on("editor-menu", (menu) => {
-          const activeFile = this.app.workspace.getActiveFile();
-          if (!activeFile) return;
-
-          // Use the link target captured by the contextmenu DOM event (if any)
-          const targetFile = this._contextMenuLinkTarget ?? activeFile;
-          this._contextMenuLinkTarget = null;
-
-          const fm = this.app.metadataCache.getFileCache(targetFile)?.frontmatter;
-          const schema = this.resolver.resolveForNote(targetFile, fm ?? {});
-
-          const title = "Edit properties";
-
-          menu.addItem((item) =>
-            item
-              .setTitle(title)
-              .setIcon("pencil")
-              .onClick(() => {
-                if (!schema) {
-                  new Notice("No schema matches this note.");
-                  return;
-                }
-                const getFields = (p: string) => this.cache.getByPath(p)?.data.fields;
-                new ContextMenuModal(
-                  this.app,
-                  targetFile,
-                  schema,
-                  getFields,
-                  (p) => void this.openSchemaEditor(p),
-                  this.settings.enableJsExecution,
-                  this
-                ).open();
-              })
-          );
-        })
-      );
-
-      // Right-click on wikilinks in properties panel → "Edit properties"
-      this.registerDomEvent(activeDocument, "contextmenu", (e: MouseEvent) => {
-        const target = e.target as HTMLElement;
-        // Only act on internal-link elements inside a metadata-property value
-        const linkEl = target.closest<HTMLElement>(
-          ".metadata-property .internal-link, .metadata-property [data-type='wikilink']"
-        );
-        if (!linkEl) return;
-
-        const propRow = linkEl.closest<HTMLElement>(".metadata-property");
-        if (!propRow) return;
-
-        const activeFile = this.app.workspace.getActiveFile();
-        if (!activeFile) return;
-
-        const fm = this.app.metadataCache.getFileCache(activeFile)?.frontmatter;
-        const schema = this.resolver.resolveForNote(activeFile, fm ?? {});
-        if (!schema) return;
-
-        e.preventDefault();
-        const menu = new Menu();
         menu.addItem((item) =>
           item
             .setTitle("Edit properties")
             .setIcon("pencil")
             .onClick(() => {
+              const fm = this.app.metadataCache.getFileCache(file)?.frontmatter;
+              const schema = this.resolver.resolveForNote(file, fm ?? {});
+              if (!schema) {
+                new Notice("No schema matches this note.");
+                return;
+              }
               const getFields = (p: string) => this.cache.getByPath(p)?.data.fields;
               new ContextMenuModal(
                 this.app,
-                activeFile,
+                file,
                 schema,
                 getFields,
                 (p) => void this.openSchemaEditor(p),
@@ -496,38 +414,177 @@ export default class MetadataValidatorPlugin extends Plugin {
               ).open();
             })
         );
-        menu.showAtPosition({ x: e.clientX, y: e.clientY });
-      });
 
-      // Bases decorator (lazy import)
-      void import("./ui/bases-decorator").then(
-        (mod: { BasesDecorator: typeof BasesDecoratorType }) => {
-          if (generation !== this.loadGeneration) return;
-          const basesDecorator = new mod.BasesDecorator(this.app, this.resolver, this.settings);
-          basesDecorator.attach();
-          this.register(() => basesDecorator.detach());
+        // "Edit schema" only when there's a schema to edit
+        const fmForSchema = this.app.metadataCache.getFileCache(file)?.frontmatter;
+        const schemaForMenu = this.resolver.resolveForNote(file, fmForSchema ?? {});
+        if (schemaForMenu) {
+          menu.addItem((item) =>
+            item
+              .setTitle("Edit schema")
+              .setIcon("settings-2")
+              .onClick(() => void this.openSchemaEditor(schemaForMenu.manifestPath))
+          );
         }
-      );
+      })
+    );
 
-      // Bases validator (lazy import)
-      void import("./ui/bases-validator").then(
-        (mod: { BasesValidator: typeof BasesValidatorType }) => {
-          if (generation !== this.loadGeneration) return;
-          this.basesValidator = new mod.BasesValidator(this.app, this.display, this.settings);
-          if (this.settings.showBasesErrors) this.basesValidator.attach();
-          this.register(() => this.basesValidator?.detach());
+    // Capture right-clicked wikilink target *before* editor-menu fires
+    this.registerDomEvent(
+      activeDocument,
+      "contextmenu",
+      (e: MouseEvent) => {
+        this._contextMenuLinkTarget = null;
+        this._contextMenuFromBases = false;
+        const el = e.target as HTMLElement | null;
+
+        // Internal links rendered inside embedded Bases views (![[*.base]])
+        const basesLinkEl = el?.closest<HTMLElement>(
+          ".internal-link[data-link-path], .internal-link[data-href]"
+        );
+        if (basesLinkEl?.closest(".bases-view")) {
+          const href =
+            basesLinkEl.getAttribute("data-link-path") ?? basesLinkEl.getAttribute("data-href");
+          if (href) {
+            const basesFile = this.app.vault.getAbstractFileByPath(href);
+            if (basesFile instanceof TFile) {
+              this._contextMenuLinkTarget = basesFile;
+              this._contextMenuFromBases = true;
+            }
+          }
+          return;
         }
-      );
 
-      // Decorate and validate the currently active file right away.
-      // file-open does not fire for notes that were already open when Obsidian
-      // restarted, so we must do this explicitly after layout is ready.
+        // CodeMirror wraps wikilink parts in .cm-hmd-internal-link spans
+        const linkSpan = el?.closest<HTMLElement>(".cm-hmd-internal-link");
+        if (!linkSpan) return;
+
+        const activeFile = this.app.workspace.getActiveFile();
+        if (!activeFile) return;
+
+        // Collect all sibling spans of the same link group to build the full link text
+        const parent = linkSpan.parentElement;
+        if (!parent) return;
+        const spans = Array.from(parent.querySelectorAll<HTMLElement>(".cm-hmd-internal-link"));
+        const linkText = (
+          spans
+            .map((s) => s.textContent ?? "")
+            .join("")
+            .split("|")[0] ?? ""
+        ).trim();
+        if (!linkText) return;
+
+        const resolved = this.app.metadataCache.getFirstLinkpathDest(linkText, activeFile.path);
+        if (resolved instanceof TFile) this._contextMenuLinkTarget = resolved;
+      },
+      { capture: true }
+    );
+
+    // Editor right-click context menu
+    this.registerEvent(
+      this.app.workspace.on("editor-menu", (menu) => {
+        const activeFile = this.app.workspace.getActiveFile();
+        if (!activeFile) return;
+
+        // Use the link target captured by the contextmenu DOM event (if any)
+        const targetFile = this._contextMenuLinkTarget ?? activeFile;
+        this._contextMenuLinkTarget = null;
+
+        const fm = this.app.metadataCache.getFileCache(targetFile)?.frontmatter;
+        const schema = this.resolver.resolveForNote(targetFile, fm ?? {});
+
+        const title = "Edit properties";
+
+        menu.addItem((item) =>
+          item
+            .setTitle(title)
+            .setIcon("pencil")
+            .onClick(() => {
+              if (!schema) {
+                new Notice("No schema matches this note.");
+                return;
+              }
+              const getFields = (p: string) => this.cache.getByPath(p)?.data.fields;
+              new ContextMenuModal(
+                this.app,
+                targetFile,
+                schema,
+                getFields,
+                (p) => void this.openSchemaEditor(p),
+                this.settings.enableJsExecution,
+                this
+              ).open();
+            })
+        );
+      })
+    );
+
+    // Right-click on wikilinks in properties panel → "Edit properties"
+    this.registerDomEvent(activeDocument, "contextmenu", (e: MouseEvent) => {
+      const target = e.target as HTMLElement;
+      // Only act on internal-link elements inside a metadata-property value
+      const linkEl = target.closest<HTMLElement>(
+        ".metadata-property .internal-link, .metadata-property [data-type='wikilink']"
+      );
+      if (!linkEl) return;
+
+      const propRow = linkEl.closest<HTMLElement>(".metadata-property");
+      if (!propRow) return;
+
       const activeFile = this.app.workspace.getActiveFile();
-      this.decorator.decorateNow();
-      if (activeFile?.extension === "md" && this.settings.enableOnOpen) {
-        await this.validateAndUpdate(activeFile);
-      }
+      if (!activeFile) return;
+
+      const fm = this.app.metadataCache.getFileCache(activeFile)?.frontmatter;
+      const schema = this.resolver.resolveForNote(activeFile, fm ?? {});
+      if (!schema) return;
+
+      e.preventDefault();
+      const menu = new Menu();
+      menu.addItem((item) =>
+        item
+          .setTitle("Edit properties")
+          .setIcon("pencil")
+          .onClick(() => {
+            const getFields = (p: string) => this.cache.getByPath(p)?.data.fields;
+            new ContextMenuModal(
+              this.app,
+              activeFile,
+              schema,
+              getFields,
+              (p) => void this.openSchemaEditor(p),
+              this.settings.enableJsExecution,
+              this
+            ).open();
+          })
+      );
+      menu.showAtPosition({ x: e.clientX, y: e.clientY });
     });
+
+    // Bases decorator (lazy import)
+    void import("./ui/bases-decorator").then(
+      (mod: { BasesDecorator: typeof BasesDecoratorType }) => {
+        if (generation !== this.loadGeneration) return;
+        const basesDecorator = new mod.BasesDecorator(this.app, this.resolver, this.settings);
+        basesDecorator.attach();
+        this.register(() => basesDecorator.detach());
+      }
+    );
+
+    // Bases validator (lazy import)
+    void import("./ui/bases-validator").then(
+      (mod: { BasesValidator: typeof BasesValidatorType }) => {
+        if (generation !== this.loadGeneration) return;
+        this.basesValidator = new mod.BasesValidator(this.app, this.display, this.settings);
+        if (this.settings.showBasesErrors) this.basesValidator.attach();
+        this.register(() => this.basesValidator?.detach());
+      }
+    );
+
+    // Decorate and validate the currently active file right away.
+    // file-open does not fire for notes that were already open when Obsidian
+    // restarted, so we must do this explicitly after layout is ready.
+    const activeFile = this.app.workspace.getActiveFile();
+    if (activeFile?.extension === "md") await this.openNote(activeFile);
   }
 
   toggleBasesValidator(enabled: boolean): void {
@@ -541,14 +598,68 @@ export default class MetadataValidatorPlugin extends Plugin {
 
   onunload(): void {
     this.loadGeneration++;
+    this.initialized = false;
+    this.waitingForCache = null;
     this.decorator?.detach();
     this.cssInjector?.remove();
     this.badges?.clearAll();
   }
 
-  private refreshLinkTargets(path: string): void {
+  /** Opening the panel is a read. Never run fixes just to restore its contents. */
+  private async populatePanel(panel: SidebarPanel): Promise<void> {
+    const file = this.app.workspace.getActiveFile();
+    if (!this.initialized || file?.extension !== "md" || !this.app.metadataCache.getFileCache(file))
+      return;
+    const generation = this.loadGeneration;
+    try {
+      const entry = this.display.get(file);
+      const results = (await entry.results).filter((result) => !result.autoFixed);
+      if (
+        generation !== this.loadGeneration ||
+        this.app.workspace.getActiveFile() !== file ||
+        !this.display.isCurrent(entry)
+      )
+        return;
+      if (entry.schema)
+        appendLegacyEnforceFolderWarning(
+          results,
+          entry.schema.enforce_folder,
+          entry.schema.manifestPath
+        );
+      panel.update(file.basename, results);
+    } catch (error) {
+      console.error("[MetadataValidator] Could not restore validation results", error);
+    }
+  }
+
+  private async openNote(file: TFile): Promise<void> {
+    const cache = this.app.metadataCache.getFileCache(file);
+    this.waitingForCache = !cache && this.isNote(file) ? file : null;
+    if (cache)
+      this.recordMetadata(file, cache, JSON.stringify(sanitizeFrontmatter(cache.frontmatter)));
+    if (!cache || !this.settings.enableOnOpen || !this.isNote(file)) {
+      this.decorator.decorateNow();
+      return;
+    }
+    // A fast validation paints the result itself and cancels this preview.
+    // Slow or asynchronous rules must not hold up the Properties UI.
+    this.decorator.schedule();
+    await this.validateAndUpdate(file);
+  }
+
+  /** Body edits move tag offsets without changing which notes match a source. */
+  private recordMetadata(file: TFile, cache: CachedMetadata, hash: string): boolean {
+    const tags = cache.tags?.map(({ tag }) => tag).join("\n") ?? "";
+    const previous = this.observed.get(file);
+    if (previous?.path === file.path && previous.hash === hash && previous.tags === tags)
+      return false;
+    this.observed.set(file, { path: file.path, hash, tags });
+    return true;
+  }
+
+  private refreshLinkTargets(path: string, scriptsOnly = false): void {
     if (this.batchRunning) return;
-    for (const source of this.display.invalidateLinksTo(path)) {
+    for (const source of this.display.invalidateLinksTo(path, scriptsOnly)) {
       if (this.validations.delete(source) && this.settings.enableOnSave) {
         this.lastValidatedHash.delete(source.path);
         this.changeScheduler.schedule(source);
@@ -634,9 +745,11 @@ export default class MetadataValidatorPlugin extends Plugin {
 
   private async validateAndUpdate(file: TFile): Promise<void> {
     if (!this.isNote(file)) return;
+    const cache = this.app.metadataCache.getFileCache(file);
+    if (!cache) return;
     const generation = this.loadGeneration;
     const previousPath = file.path;
-    const hashBefore = this.frontmatterHash(file);
+    const hashBefore = JSON.stringify(sanitizeFrontmatter(cache.frontmatter));
     const token = Symbol();
     this.validations.set(file, token);
     const isCurrent = () =>

@@ -19,7 +19,7 @@ export class DescriptionHelp extends Component {
   private pinned = false;
   private active = false;
   private timer: { window: Window; id: number } | null = null;
-  private documents = new Map<Document, { owner: Component; references: number }>();
+  private popupScope: Component | null = null;
 
   bind(target: HTMLElement, raw: unknown, heading?: string, pinOnClick = false): void {
     if (!this.active) return;
@@ -37,7 +37,6 @@ export class DescriptionHelp extends Component {
 
     const child = new Component();
     this.addChild(child);
-    this.retainDocument(target.ownerDocument);
     const id = `mv-description-${++nextDescriptionId}`;
     const original = target.getAttribute("aria-describedby");
     const accessibleText = target.createSpan({ cls: "mv-description-sr", text, attr: { id } });
@@ -80,7 +79,6 @@ export class DescriptionHelp extends Component {
     child.register(() => {
       if (this.anchor === target) this.hide();
       this.cancelTimer();
-      this.releaseDocument(target.ownerDocument);
       accessibleText.remove();
       if (original === null) target.removeAttribute("aria-describedby");
       else target.setAttribute("aria-describedby", original);
@@ -125,28 +123,25 @@ export class DescriptionHelp extends Component {
     this.clear();
   }
 
-  private retainDocument(doc: Document): void {
-    const existing = this.documents.get(doc);
-    if (existing) {
-      existing.references++;
-      return;
-    }
+  /** No global keyboard or scroll handlers while the help is closed. */
+  private watchPopup(doc: Document): void {
     const owner = this.addChild(new Component());
-    this.documents.set(doc, { owner, references: 1 });
-    const ownsPopup = () => this.popup?.ownerDocument === doc;
+    this.popupScope = owner;
     owner.registerDomEvent(
       doc,
       "keydown",
       (event) => {
-        if (event.key !== "Escape" || !ownsPopup()) return;
-        event.preventDefault();
-        event.stopImmediatePropagation();
+        if (event.key !== "Escape") return;
+        const target = event.target as Node;
+        if (this.pinned && (this.anchor?.contains(target) || this.popup?.contains(target))) {
+          event.preventDefault();
+          event.stopPropagation();
+        }
         this.hide();
       },
       true
     );
     owner.registerDomEvent(doc, "pointerdown", (event) => {
-      if (!ownsPopup()) return;
       const target = event.target as Node;
       if (!this.popup?.contains(target) && !this.anchor?.contains(target)) this.hide();
     });
@@ -154,21 +149,11 @@ export class DescriptionHelp extends Component {
       doc,
       "scroll",
       (event) => {
-        if (ownsPopup() && !this.popup?.contains(event.target as Node)) this.hide();
+        if (!this.popup?.contains(event.target as Node)) this.hide();
       },
-      true
+      { capture: true, passive: true }
     );
-    if (doc.defaultView)
-      owner.registerDomEvent(doc.defaultView, "resize", () => {
-        if (ownsPopup()) this.hide();
-      });
-  }
-
-  private releaseDocument(doc: Document): void {
-    const entry = this.documents.get(doc);
-    if (!entry || --entry.references > 0) return;
-    this.removeChild(entry.owner);
-    this.documents.delete(doc);
+    if (doc.defaultView) owner.registerDomEvent(doc.defaultView, "resize", () => this.hide());
   }
 
   private schedule(target: HTMLElement, callback: () => void, delay: number): void {
@@ -201,6 +186,7 @@ export class DescriptionHelp extends Component {
     const doc = target.ownerDocument;
     const popup = doc.body.createDiv({ cls: "mv-description-popover", attr: { role: "tooltip" } });
     this.popup = popup;
+    this.watchPopup(doc);
     if (heading) popup.createDiv({ cls: "mv-description-heading", text: heading });
     popup.createDiv({ cls: "mv-description-text", text });
     popup.addEventListener("mouseenter", () => this.cancelTimer());
@@ -221,6 +207,8 @@ export class DescriptionHelp extends Component {
   private hide(): void {
     this.cancelTimer();
     if (this.pinned) this.anchor?.setAttribute("aria-expanded", "false");
+    if (this.popupScope) this.removeChild(this.popupScope);
+    this.popupScope = null;
     this.popup?.remove();
     this.popup = null;
     this.anchor = null;

@@ -68,6 +68,21 @@ function makeSchema(overrides: Partial<ResolvedSchema> = {}): ResolvedSchema {
 }
 
 describe("applyVaultAutoFixes", () => {
+  it("skips unindexed files without applying path rules", async () => {
+    const note = makeFile("books/A.md");
+    const rename = vi.fn();
+    const app = makeApp([note], new Map(), rename);
+    vi.spyOn(app.metadataCache, "getFileCache").mockReturnValue(null);
+    const summary = await applyVaultAutoFixes({
+      app,
+      schemasRoot: "schemas",
+      resolver: { resolveForNote: () => makeSchema({ enforce_folder: "done/" }) },
+      engine: { validate: vi.fn(async () => []) },
+    });
+    expect(rename).not.toHaveBeenCalled();
+    expect(summary).toMatchObject({ warnings: 1, changed: 0 });
+  });
+
   it("writes auto-fixed frontmatter for matching notes and skips schema files", async () => {
     const note = makeFile("books/clean-code.md");
     const other = makeFile("notes/random.md");

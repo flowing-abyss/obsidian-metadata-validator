@@ -42,6 +42,7 @@ describe("plugin startup cancellation", () => {
     const app = {
       viewRegistry: { registerView: vi.fn(), unregisterView: vi.fn() },
       workspace: {
+        layoutReady: false,
         containerEl: document.body,
         iterateAllLeaves: vi.fn(),
         onLayoutReady: (callback: () => Promise<void>) => (ready = callback),
@@ -63,11 +64,25 @@ describe("plugin startup cancellation", () => {
     return { plugin, app, ready: () => ready() };
   }
 
+  it("restores the sidebar without starting settings or schema I/O before layout", async () => {
+    const { plugin, app, ready } = setup();
+    const settings = vi.spyOn(plugin, "loadSettings");
+    const load = vi.spyOn(ManifestCache.prototype, "load").mockResolvedValue();
+    await plugin.onload();
+    expect(app.viewRegistry.registerView).toHaveBeenCalledOnce();
+    expect(settings).not.toHaveBeenCalled();
+    expect(load).not.toHaveBeenCalled();
+    plugin.onunload();
+    await ready();
+    expect(settings).not.toHaveBeenCalled();
+  });
+
   it("stops startup if unloaded while settings are loading", async () => {
-    const { plugin } = setup();
+    const { plugin, ready } = setup();
     let finish!: () => void;
     vi.spyOn(plugin, "loadSettings").mockReturnValue(new Promise((resolve) => (finish = resolve)));
-    const loading = plugin.onload();
+    await plugin.onload();
+    const loading = ready();
     expect(() => plugin.onunload()).not.toThrow();
     finish();
     await loading;
@@ -91,13 +106,16 @@ describe("plugin startup cancellation", () => {
     );
     const rebuild = vi.spyOn(SchemaResolver.prototype, "rebuild");
     const attach = vi.spyOn(PropertyDecorator.prototype, "attach");
+    const command = vi.spyOn(plugin, "addCommand");
     await plugin.onload();
     const layout = ready();
+    await vi.waitFor(() => expect(ManifestCache.prototype.load).toHaveBeenCalledOnce());
     plugin.onunload();
     finish();
     await layout;
     expect(rebuild).not.toHaveBeenCalled();
     expect(attach).not.toHaveBeenCalled();
+    expect(command).not.toHaveBeenCalled();
     expect(app.vault.on).not.toHaveBeenCalled();
   });
 
@@ -117,7 +135,8 @@ describe("plugin startup cancellation", () => {
   });
 
   it("does not redraw badges or properties when note validation completes after unload", async () => {
-    const { plugin } = setup();
+    const { plugin, ready } = setup();
+    vi.spyOn(ManifestCache.prototype, "load").mockResolvedValue();
     type Outcome = Awaited<ReturnType<typeof noteValidation.validateNote>>;
     let finish!: (outcome: Outcome) => void;
     vi.spyOn(noteValidation, "validateNote").mockReturnValue(
@@ -128,6 +147,8 @@ describe("plugin startup cancellation", () => {
       .spyOn(PropertyDecorator.prototype, "decorateNow")
       .mockImplementation(() => {});
     await plugin.onload();
+    await ready();
+    decorate.mockClear();
     plugin.settings.showFileExplorerBadges = true;
     const file = { path: "note.md", basename: "note", extension: "md" } as TFile;
     const pending = (

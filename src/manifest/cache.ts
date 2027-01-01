@@ -1,4 +1,4 @@
-import type { App, TFile } from "obsidian";
+import { type App, TFile, Vault } from "obsidian";
 import { parseManifest } from "./parser";
 import type { Manifest, RulesFile } from "../types";
 
@@ -18,8 +18,13 @@ export class ManifestCache {
     this.reads.clear();
     this.manifests.clear();
     this.rulesFiles.clear();
-    const files = this.app.vault.getMarkdownFiles();
-    const schemaFiles = files.filter((f) => this.isManifestFile(f) || this.isRulesFile(f));
+    if (!this.schemasRoot) return;
+    const root = this.app.vault.getFolderByPath(this.schemasRoot);
+    if (!root) return;
+    const schemaFiles: TFile[] = [];
+    Vault.recurseChildren(root, (file) => {
+      if (file instanceof TFile && this.isSchemaPath(file.path)) schemaFiles.push(file);
+    });
 
     await Promise.all(schemaFiles.map((file) => this.refresh(file)));
   }

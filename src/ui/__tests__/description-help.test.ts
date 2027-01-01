@@ -20,6 +20,23 @@ describe("DescriptionHelp", () => {
     help.unload();
   });
 
+  it("never consumes Escape while the user is editing text outside a tooltip", () => {
+    const help = new DescriptionHelp();
+    help.load();
+    const button = document.body.createEl("button");
+    const editor = document.body.createDiv("cm-content");
+    help.bind(button, "Description.");
+    button.dispatchEvent(new FocusEvent("focusin", { bubbles: true }));
+    const key = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+    const receive = vi.fn();
+    editor.addEventListener("keydown", receive);
+    editor.dispatchEvent(key);
+    expect(key.defaultPrevented).toBe(false);
+    expect(receive).toHaveBeenCalledOnce();
+    expect(document.querySelector(".mv-description-popover")).toBeNull();
+    help.unload();
+  });
+
   it("supports pinned help, Escape, and cleanup without interpreting HTML", () => {
     const help = new DescriptionHelp();
     help.load();
@@ -61,15 +78,18 @@ describe("DescriptionHelp", () => {
     help.unload();
   });
 
-  it("dismisses help in its own document and releases handlers after the last binding", () => {
+  it("only observes keyboard and scroll events during a visible popup", () => {
     const other = document.implementation.createHTMLDocument("Pop-out");
     const help = new DescriptionHelp();
     help.load();
     const first = other.body.createEl("button");
     const second = other.body.createEl("button");
     const remove = vi.spyOn(other, "removeEventListener");
+    const add = vi.spyOn(other, "addEventListener");
     help.bind(first, "First.", undefined, true);
     help.bind(second, "Second.", undefined, true);
+    expect(add.mock.calls.map(([type]) => type)).not.toContain("keydown");
+    expect(add.mock.calls.map(([type]) => type)).not.toContain("scroll");
     first.click();
     document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
     expect(other.querySelector(".mv-description-popover")).not.toBeNull();
@@ -77,10 +97,13 @@ describe("DescriptionHelp", () => {
     expect(other.querySelector(".mv-description-popover")).toBeNull();
 
     help.unbind(first);
-    expect(remove).not.toHaveBeenCalled();
+    expect(remove).toHaveBeenCalledTimes(3);
+    remove.mockClear();
     second.click();
     other.body.dispatchEvent(new Event("pointerdown", { bubbles: true }));
     expect(other.querySelector(".mv-description-popover")).toBeNull();
+    expect(remove).toHaveBeenCalledTimes(3);
+    remove.mockClear();
     second.click();
     other.dispatchEvent(new Event("scroll"));
     expect(other.querySelector(".mv-description-popover")).toBeNull();

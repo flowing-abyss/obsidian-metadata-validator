@@ -181,7 +181,9 @@ export class ValidationEngine {
       if (r) results.push(r);
     }
 
-    if (field.options) {
+    // An empty property has no values to check against a potentially vault-wide source.
+    const hasValues = value != null && (!Array.isArray(value) || value.length > 0);
+    if (field.options && hasValues) {
       // Skip options validation when a default was inserted into an empty field
       // (the user never chose that value).
       const skipOptions = info.wasFixed && info.isEmpty;
@@ -227,7 +229,7 @@ export class ValidationEngine {
       if (r) results.push(r);
     }
 
-    if ((field.type === "link" || field.type === "multilink") && field.source) {
+    if (hasValues && (field.type === "link" || field.type === "multilink") && field.source) {
       const resolution = await resolveSourceWithStatus(
         field.source,
         this.app,
