@@ -30,7 +30,6 @@ export class KeyboardDatePicker {
     private readonly choose: (value: string) => void
   ) {
     this.el = parent.createDiv("mv-keyboard-calendar mv-hidden");
-    this.el.setAttribute("aria-label", "Choose a date");
   }
 
   get visible(): boolean {

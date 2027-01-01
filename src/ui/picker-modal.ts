@@ -116,7 +116,6 @@ export class PickerModal extends Modal {
     this.selectionEl = optionsEl.createDiv("mv-picker-selected");
     const listEl = optionsEl.createDiv("mv-picker-list");
     this.renderSelection(listEl);
-    listEl.setAttribute("aria-label", "All options");
     this.focusedIdx = 0;
     this.renderOptions(listEl, this.options, search.value);
 

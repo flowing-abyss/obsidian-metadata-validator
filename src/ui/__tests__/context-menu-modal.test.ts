@@ -111,6 +111,26 @@ describe("ContextMenuModal", () => {
       }
     );
 
+    it("uses the field name and description without a duplicate input tooltip", async () => {
+      const { modal, finish } = setup(undefined, {
+        fields: { status: { type: "text", label: "Status", description: "Current stage" } },
+      });
+      const opening = modal.onOpen();
+      finish([]);
+      await opening;
+      const input = modal.contentEl.querySelector(
+        ".mv-field-value input, .mv-field-value textarea"
+      )!;
+      expect(input.hasAttribute("aria-label")).toBe(false);
+      expect(
+        modal.contentEl.querySelector(`#${input.getAttribute("aria-labelledby")}`)?.textContent
+      ).toBe("Status");
+      expect(
+        modal.contentEl.querySelector(`#${input.getAttribute("aria-describedby")}`)?.textContent
+      ).toBe("Current stage");
+      modal.onClose();
+    });
+
     it("disposes the old tooltip and footer measurement when rerendering", async () => {
       const frame = vi.spyOn(window, "requestAnimationFrame").mockReturnValue(42);
       const cancel = vi.spyOn(window, "cancelAnimationFrame");

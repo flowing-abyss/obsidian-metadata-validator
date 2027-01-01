@@ -137,6 +137,8 @@ describe("PropertyDecorator", () => {
     const firstButton = document.querySelector<HTMLElement>("[data-mv-picker='true']");
     expect(firstButton).not.toBeNull();
     expect(firstButton?.getAttribute("data-mv-picker-context")).toContain("Notes/first.md");
+    expect(firstButton?.hasAttribute("aria-label")).toBe(false);
+    expect(firstButton?.textContent).toContain("Edit tags");
 
     setActiveFile("Notes/second.md");
     await decorator.decorateAll();

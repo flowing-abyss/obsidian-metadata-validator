@@ -317,10 +317,11 @@ export class PropertyDecorator {
     const btn = row.createEl("button");
     btn.setAttribute(PICKER_ATTR, "true");
     btn.setAttribute(PICKER_CONTEXT_ATTR, pickerContext);
-    btn.setAttribute("aria-label", fieldDef.type);
     btn.className = isPicker ? "mv-picker-btn clickable-icon" : "mv-type-icon clickable-icon";
     row.classList.add(HAS_PICKER_CLASS);
     setIcon(btn, iconName);
+    const action = fieldDef.type === "boolean" ? "Toggle" : "Edit";
+    btn.createSpan({ cls: "mv-description-sr", text: `${action} ${fieldDef.label ?? fieldKey}` });
 
     if (isPicker) {
       btn.addEventListener("click", (e) => {

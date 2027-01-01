@@ -31,6 +31,17 @@ describe("PickerModal", () => {
       { value: "topic", label: "Topic", group: "Topics", type: "multiselect" },
     ];
 
+    it("keeps generic tooltips off the options and selected values", async () => {
+      const modal = makeModal({ type: "multiselect", options }, ["working"]);
+      await modal.onOpen();
+      const list = modal.contentEl.querySelector(".mv-picker-list")!;
+      const group = modal.contentEl.querySelector(".mv-picker-selected-values")!;
+      expect(list.hasAttribute("aria-label")).toBe(false);
+      expect(group.hasAttribute("aria-label")).toBe(false);
+      const label = group.getAttribute("aria-labelledby");
+      expect(modal.contentEl.querySelector(`#${label}`)?.textContent).toBe("Selected values");
+    });
+
     it("shows selected values above the full list without removing or moving their rows", async () => {
       const modal = makeModal({ type: "multiselect", options }, ["working", "topic"]);
       await modal.onOpen();
@@ -108,9 +119,7 @@ describe("PickerModal", () => {
         expect(rows[1]?.getAttribute("aria-pressed")).toBe("false");
         expect(rows[3]?.getAttribute("aria-pressed")).toBe("true");
         expect(document.activeElement?.getAttribute("aria-label")).toBe("Remove Topic");
-        expect(
-          modal.contentEl.querySelector(".mv-picker-selected-values")?.getAttribute("aria-label")
-        ).toBe("Selected values");
+        expect(modal.contentEl.querySelector(".mv-picker-selected-values[aria-label]")).toBeNull();
       } finally {
         modal.contentEl.remove();
       }

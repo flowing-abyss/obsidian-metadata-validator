@@ -11,9 +11,9 @@
     "install:vault": "bash test-vault/.obsidian/plugins/metadata-validator/install.sh",
     "build:vault": "npm run build && bash test-vault/.obsidian/plugins/metadata-validator/install.sh",
     "version": "node version-bump.mjs && git add manifest.json versions.json",
-    "lint": "eslint .",
-    "lint:fix": "eslint . --fix",
-    "obsidian:lint": "eslint .",
+    "lint": "eslint . --suppressions-location .config/eslint-suppressions.json",
+    "lint:fix": "npm run lint -- --fix",
+    "obsidian:lint": "npm run lint",
     "format": "prettier --write \"src/**/*.ts\" manifest.json package.json versions.json version-bump.mjs",
     "format:check": "prettier --check \"src/**/*.ts\" manifest.json package.json versions.json version-bump.mjs",
     "test": "vitest run",
@@ -26,7 +26,7 @@
   "nano-staged": {
     "src/**/*.ts": [
       "prettier --write",
-      "eslint --fix"
+      "eslint --fix --suppressions-location .config/eslint-suppressions.json"
     ],
     "{manifest,package,versions}.json": [
       "prettier --write"

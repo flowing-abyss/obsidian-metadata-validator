@@ -18,6 +18,7 @@ describe("keyboard dates", () => {
     const choose = vi.fn();
     const picker = new KeyboardDatePicker(document.body, choose);
     picker.show("29/02/2028", "DD/MM/YYYY");
+    expect(picker.el.hasAttribute("aria-label")).toBe(false);
     expect(document.activeElement?.getAttribute("data-date")).toBe("2028-02-29");
     expect(picker.el.querySelector('[aria-pressed="true"]')?.getAttribute("data-date")).toBe(
       "2028-02-29"

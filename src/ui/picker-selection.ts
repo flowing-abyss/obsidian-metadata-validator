@@ -1,6 +1,7 @@
 import { setIcon } from "obsidian";
 import type { FieldOption } from "../types";
 import { renderPickerOptionContent } from "./picker-option";
+import { labelBy } from "./control-label";
 
 /** Compact removal shortcuts; selection also stays in the full list below. */
 export function renderPickerSelection(
@@ -18,7 +19,7 @@ export function renderPickerSelection(
   const values = container.createDiv("mv-picker-selected-values");
   values.setAttribute("tabindex", "0");
   values.setAttribute("role", "group");
-  values.setAttribute("aria-label", "Selected values");
+  labelBy(values, container.createSpan({ text: "Selected values", attr: { hidden: "" } }));
 
   const choices = new Map(options.map((option) => [option.value, option]));
   const ordered = new Set(

@@ -86,6 +86,20 @@ function setup() {
 afterEach(() => document.body.replaceChildren());
 
 describe("single-window keyboard properties", () => {
+  it("names the search input without adding a hover tooltip", async () => {
+    const { modal, open, back } = setup();
+    const label = () => {
+      expect(modal.inputEl.hasAttribute("aria-label")).toBe(false);
+      return modal.modalEl.querySelector(`#${modal.inputEl.getAttribute("aria-labelledby")}`)
+        ?.textContent;
+    };
+    expect(label()).toBe("Search properties of Example");
+    await open("status");
+    expect(label()).toBe("Status");
+    await back();
+    expect(label()).toBe("Search properties of Example");
+  });
+
   it("keeps fixed properties visible without editable actions or writes", async () => {
     const { modal, open, choose, finish, write, back } = setup();
     await open("fixed");

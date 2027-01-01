@@ -1,6 +1,7 @@
 import { App, Modal, Notice, Setting, TFile, parseYaml, setIcon, stringifyYaml } from "obsidian";
 import type { ManifestCache } from "../manifest/cache";
 import { mergeSchemas } from "../schema/merger";
+import { labelBy } from "./control-label";
 import type {
   FieldOption,
   FieldType,
@@ -932,10 +933,13 @@ export class SchemaEditorModal extends Modal {
           cls: "mv-option-description",
           attr: {
             placeholder: "Description (optional)",
-            "aria-label": "Option description",
             rows: "2",
           },
         });
+        labelBy(
+          descriptionInput,
+          row.createSpan({ text: "Option description", attr: { hidden: "" } })
+        );
         descriptionInput.value = opt.description ?? "";
 
         const commit = () => {
