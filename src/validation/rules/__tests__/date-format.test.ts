@@ -90,6 +90,16 @@ describe("checkDateFormat", () => {
     expect(checkDateFormat("date", "2024-03-15", undefined, PATH)).toBeNull();
   });
 
+  it("warns about impossible ISO days without requiring an explicit format", () => {
+    for (const date of ["2027-02-29", "2028-02-30", "2027-04-31"]) {
+      const result = checkDateFormat("start", date, undefined, PATH);
+      expect(result?.severity).toBe("warning");
+      expect(result?.message).toContain(date);
+    }
+    expect(checkDateFormat("start", "2028-02-29", undefined, PATH)).toBeNull();
+    expect(checkDateFormat("start", "0099-01-01", undefined, PATH)).toBeNull();
+  });
+
   it("returns warning for an unrecognisable string without format", () => {
     const r = checkDateFormat("date", "not-a-date", undefined, PATH);
     expect(r?.severity).toBe("warning");

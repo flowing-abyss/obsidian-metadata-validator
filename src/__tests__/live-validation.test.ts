@@ -240,6 +240,41 @@ describe("live validation in an open note", () => {
     await scan;
   });
 
+  it("counts a note with both errors and warnings in both totals but only once as unclean", async () => {
+    const { plugin, panel, content, validate, a } = await setup();
+    validate.mockImplementation(async (file) =>
+      file === a
+        ? [
+            {
+              field: "status",
+              severity: "error",
+              message: "Invalid status",
+              rule: "options",
+              manifestPath: schemaPath,
+              autoFixed: false,
+            },
+            {
+              field: "start",
+              severity: "warning",
+              message: "Invalid date",
+              rule: "date-format",
+              manifestPath: schemaPath,
+              autoFixed: false,
+            },
+          ]
+        : []
+    );
+    const scan = plugin["scanVaultForSidebar"]();
+    await vi.advanceTimersByTimeAsync(250);
+    const report = await scan;
+    expect(report.stats).toEqual({ total: 2, errors: 1, warnings: 1, noSchema: 0 });
+    panel.showVaultScan(report);
+    expect(content.querySelector(".mv-stat-clean")?.textContent).toBe("1");
+    expect(content.querySelector(".mv-vault-issues-summary")?.textContent).toBe(
+      "1 note with issues · 1 error · 1 warning"
+    );
+  });
+
   it.each([true, false])(
     "updates properties, badges and the panel together with save %s",
     async (enableOnSave) => {
@@ -272,6 +307,21 @@ describe("live validation in an open note", () => {
       document.querySelector("[data-mv-validator], [data-mv-picker], .mv-explorer-badge")
     ).toBeNull();
     expect(content.querySelector(".mv-sidebar-row")).toBeNull();
+    expect(content.textContent).toContain("No matching schema");
+    expect(content.querySelector(".mv-sidebar-ok")).toBeNull();
+    change(a, "open");
+    await vi.advanceTimersByTimeAsync(60);
+    expect(content.querySelector(".mv-sidebar-ok")).not.toBeNull();
+  });
+
+  it("opens an invalid schema as text instead of replacing its malformed options on save", async () => {
+    const { app, plugin } = await setup();
+    const open = vi.spyOn(app.workspace, "openLinkText").mockResolvedValue();
+    const source = manifest.replace("[{ value: open }, { value: closed }]", "[{value: null}]");
+    await app.vault.modify(app.vault.getFileByPath(schemaPath)!, source);
+    await vi.advanceTimersByTimeAsync(100);
+    await plugin.openSchemaEditor(schemaPath);
+    expect(open).toHaveBeenCalledWith(schemaPath, "");
   });
 
   it("keeps background results out of the active note and avoids repainting it", async () => {

@@ -8,7 +8,7 @@ import { checkOptions } from "./rules/options";
 import { checkLinkSource } from "./rules/link-source";
 import { checkLinkExists } from "./rules/link-exists";
 import { checkDateFormat } from "./rules/date-format";
-import { checkNumberRange } from "./rules/number-range";
+import { checkNumber } from "./rules/number-range";
 import { runJsValidator } from "./rules/js-validator";
 import { resolveSourceWithStatus } from "../schema/source-resolver";
 
@@ -71,7 +71,7 @@ export class ValidationEngine {
       results.push({
         field: "__manifest__",
         severity: "warning",
-        message: `Schema file has invalid YAML, its rules are ignored: ${error}`,
+        message: `Check the schema in ${error}`,
         rule: "manifest-config",
         manifestPath: schema.manifestPath,
         autoFixed: false,
@@ -219,8 +219,8 @@ export class ValidationEngine {
       }
     }
 
-    if (field.type === "number" && (field.min !== undefined || field.max !== undefined)) {
-      const r = checkNumberRange(fieldName, value, field.min, field.max, manifestPath);
+    if (field.type === "number") {
+      const r = checkNumber(fieldName, value, field.min, field.max, manifestPath);
       if (r) results.push(r);
     }
 

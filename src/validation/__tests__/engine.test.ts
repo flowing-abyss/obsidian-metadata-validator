@@ -537,6 +537,26 @@ describe("ValidationEngine", () => {
     expect(range?.field).toBe("rating");
   });
 
+  it("reports invalid numeric values separately from range errors even without bounds", async () => {
+    const engine = new ValidationEngine(makeApp(), { enableJsExecution: false });
+    const file = { path: "A.md" } as TFile;
+    const schema: ResolvedSchema = {
+      ...SCHEMA,
+      fields: { focus: { type: "number", min: 0, max: 10 }, learn: { type: "number" } },
+    };
+    for (const value of ["not-a-number", true, [5], "Infinity"]) {
+      const results = await engine.validate(file, { focus: value, learn: value }, schema);
+      expect(results.map((r) => [r.field, r.rule, r.severity])).toEqual([
+        ["focus", "number-type", "error"],
+        ["learn", "number-type", "error"],
+      ]);
+      expect(results[0]?.message).toContain(String(value));
+    }
+    for (const focus of [null, "", 0, 9.5, "10"]) {
+      expect(await engine.validate(file, { focus }, schema)).toEqual([]);
+    }
+  });
+
   it("skips JS validator when enableJsExecution is false", async () => {
     const app = makeApp();
     const engine = new ValidationEngine(app, { enableJsExecution: false });

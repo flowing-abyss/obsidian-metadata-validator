@@ -419,6 +419,19 @@ describe("BasesValidator", () => {
     expect(document.getElementById("mv-validator-tooltip")).not.toBeNull();
   });
 
+  it("closes a tooltip when a virtualized row disappears without mouseleave", async () => {
+    renderBasesRow("Notes/proj.md", { status: "draft" });
+    const { validator } = makeContext([error]);
+    await validator.decorateBases();
+    const cell = document.querySelector<HTMLElement>("[data-property='note.status']")!;
+    cell.dispatchEvent(new MouseEvent("mouseenter"));
+    await vi.dynamicImportSettled();
+    expect(document.getElementById("mv-validator-tooltip")?.textContent).toContain(error.message);
+    cell.closest(".bases-tr")!.remove();
+    await Promise.resolve();
+    expect(document.getElementById("mv-validator-tooltip")).toBeNull();
+  });
+
   it("redecorates only rows for the file scheduled by the plugin", async () => {
     vi.useFakeTimers();
     const fileA = makeFile("Notes/a.md");

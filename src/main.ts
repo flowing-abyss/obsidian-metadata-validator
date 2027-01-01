@@ -350,7 +350,7 @@ export default class MetadataValidatorPlugin extends Plugin {
         if (!file || file.extension !== "md") {
           this.waitingForCache = null;
           this.decorator.decorateNow();
-          this.updateSidebarPanel("", []);
+          this.getSidebarPanel()?.update("", [], false);
           return;
         }
         await this.openNote(file);
@@ -626,7 +626,7 @@ export default class MetadataValidatorPlugin extends Plugin {
           entry.schema.enforce_folder,
           entry.schema.manifestPath
         );
-      panel.update(file.basename, results);
+      panel.update(file.basename, results, entry.schema !== null);
     } catch (error) {
       console.error("[MetadataValidator] Could not restore validation results", error);
     }
@@ -838,7 +838,7 @@ export default class MetadataValidatorPlugin extends Plugin {
     this.badges.setStatus(file.path, status);
     if (this.settings.showFileExplorerBadges) this.badges.render(file.path);
     if (this.app.workspace.getActiveFile() === file)
-      this.updateSidebarPanel(file.basename, results);
+      this.getSidebarPanel()?.update(file.basename, results, schema !== null);
   }
 
   /**
@@ -873,11 +873,6 @@ export default class MetadataValidatorPlugin extends Plugin {
         this.backlinkScheduler.schedule(target);
       }
     }
-  }
-
-  /** Look up the live SidebarPanel instance from the workspace — never stale. */
-  private updateSidebarPanel(fileName: string, results: ValidationResult[]): void {
-    this.getSidebarPanel()?.update(fileName, results);
   }
 
   private async validateForVaultScan(file: TFile): Promise<{
@@ -930,7 +925,7 @@ export default class MetadataValidatorPlugin extends Plugin {
       }
 
       if (scan.errors > 0) errorFiles++;
-      else if (scan.warnings > 0) warningFiles++;
+      if (scan.warnings > 0) warningFiles++;
 
       if (scan.issues.length > 0) {
         reports.push({
@@ -1088,19 +1083,23 @@ export default class MetadataValidatorPlugin extends Plugin {
   }
 
   async openSchemaEditor(manifestPath: string | null): Promise<void> {
-    const { SchemaEditorModal } = await import("./ui/schema-editor-modal");
-
     let path = manifestPath;
     let data = {};
 
     if (path) {
-      const manifest = this.cache.getAll().find((m) => m.path === path);
+      const manifest = this.cache.getByPath(path);
+      if (manifest?.data.parseError) {
+        new Notice("Fix the schema in the note before using the schema editor.");
+        await this.app.workspace.openLinkText(path, "");
+        return;
+      }
       data = manifest?.data ?? {};
     } else {
       // Prompt for folder path then create
       path = `${this.settings.schemasRoot}/new-schema/manifest.md`;
     }
 
+    const { SchemaEditorModal } = await import("./ui/schema-editor-modal");
     new SchemaEditorModal(
       this.app,
       path,

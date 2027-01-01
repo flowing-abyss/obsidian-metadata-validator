@@ -85,8 +85,9 @@ function extractYMD(str: string, format: string): [number, number, number] | nul
 
 function isCalendarDate(year: number, month: number, day: number): boolean {
   if (month < 1 || month > 12 || day < 1) return false;
-  const d = new Date(year, month - 1, day);
-  return d.getFullYear() === year && d.getMonth() === month - 1 && d.getDate() === day;
+  const d = new Date(0);
+  d.setUTCFullYear(year, month - 1, day);
+  return d.getUTCFullYear() === year && d.getUTCMonth() === month - 1 && d.getUTCDate() === day;
 }
 
 export function checkDateFormat(
@@ -128,8 +129,11 @@ export function checkDateFormat(
       }
     }
   } else {
-    // No format — warn if the value is clearly not a date
-    if (isNaN(Date.parse(str))) {
+    // Date.parse silently rolls an impossible ISO day into the next month.
+    const iso = /^(\d{4})-(\d{2})-(\d{2})$/.exec(str);
+    if (
+      iso ? !isCalendarDate(Number(iso[1]), Number(iso[2]), Number(iso[3])) : isNaN(Date.parse(str))
+    ) {
       return {
         field,
         severity: "warning",

@@ -20,7 +20,7 @@ export class BasesValidator {
   private pendingFullDecorate = false;
   private readonly pendingFilePaths = new Set<string>();
   private readonly pendingRows = new Set<HTMLElement>();
-  private readonly tooltipDisposers = new Map<Document, () => void>();
+  private readonly tooltipAnchors = new Map<Document, HTMLElement>();
 
   /**
    * Tracks the most recent mouseenter/mouseleave listeners per cell so they
@@ -60,6 +60,9 @@ export class BasesValidator {
       embedded.set(editor, views);
     }
     const observer = new MutationObserver((mutations) => {
+      // Virtual scrolling can remove the hovered cell without firing mouseleave.
+      const anchor = this.tooltipAnchors.get(doc);
+      if (anchor && !anchor.isConnected) this.removeTooltipListeners(anchor);
       const editors = new Set<Element>();
       const affectedRows = new Set<HTMLElement>();
       for (const m of mutations) {
@@ -158,8 +161,8 @@ export class BasesValidator {
       this.removeTooltipListeners(el);
       el.classList.remove("mv-bases-error", "mv-bases-warning");
     });
-    this.tooltipDisposers.get(doc)?.();
-    this.tooltipDisposers.delete(doc);
+    const anchor = this.tooltipAnchors.get(doc);
+    if (anchor) this.removeTooltipListeners(anchor);
   }
 
   private scheduleFullDecorate(): void {
@@ -332,7 +335,7 @@ export class BasesValidator {
       const cleanup = () => {
         hover++;
         dispose?.();
-        if (this.tooltipDisposers.get(doc) === dispose) this.tooltipDisposers.delete(doc);
+        if (this.tooltipAnchors.get(doc) === cell) this.tooltipAnchors.delete(doc);
         dispose = null;
       };
       const enter: EventListener = () => {
@@ -342,7 +345,7 @@ export class BasesValidator {
             if (hover !== currentHover || !cell.isConnected || !this.isActive(component, doc))
               return;
             dispose = mod.showValidatorTooltip(cell, results, this.app);
-            this.tooltipDisposers.set(doc, dispose);
+            this.tooltipAnchors.set(doc, cell);
           }
         );
       };
