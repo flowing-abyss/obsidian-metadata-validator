@@ -5,7 +5,15 @@ let nextDescriptionId = 0;
 
 /** Shared plain-text help for mouse, keyboard and touch. Owned by the view lifecycle. */
 export class DescriptionHelp extends Component {
-  private bindings = new Map<HTMLElement, () => void>();
+  private bindings = new Map<
+    HTMLElement,
+    {
+      text: string;
+      heading?: string;
+      pinOnClick: boolean;
+      dispose: () => void;
+    }
+  >();
   private popup: HTMLElement | null = null;
   private anchor: HTMLElement | null = null;
   private pinned = false;
@@ -14,9 +22,17 @@ export class DescriptionHelp extends Component {
   private documents = new Map<Document, { owner: Component; references: number }>();
 
   bind(target: HTMLElement, raw: unknown, heading?: string, pinOnClick = false): void {
-    this.unbind(target);
     if (!this.active) return;
     const text = descriptionText(raw);
+    const binding = this.bindings.get(target);
+    if (
+      binding &&
+      binding.text === text &&
+      binding.heading === heading &&
+      binding.pinOnClick === pinOnClick
+    )
+      return;
+    this.unbind(target);
     if (!text) return;
 
     const child = new Component();
@@ -71,17 +87,22 @@ export class DescriptionHelp extends Component {
       target.removeClass("mv-has-description");
       if (pinOnClick) target.removeAttribute("aria-expanded");
     });
-    this.bindings.set(target, () => this.removeChild(child));
+    this.bindings.set(target, {
+      text,
+      heading,
+      pinOnClick,
+      dispose: () => this.removeChild(child),
+    });
   }
 
   unbind(target: HTMLElement): void {
-    this.bindings.get(target)?.();
+    this.bindings.get(target)?.dispose();
     this.bindings.delete(target);
   }
 
   clear(): void {
     this.hide();
-    for (const dispose of this.bindings.values()) dispose();
+    for (const binding of this.bindings.values()) binding.dispose();
     this.bindings.clear();
   }
 

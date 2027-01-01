@@ -8,7 +8,7 @@ function makeApp(files: Record<string, string>): App {
       createConfigured__: (opts: { files: Record<string, string> }) => App;
     }
   ).createConfigured__({ files });
-  vi.spyOn(app.vault, "read").mockImplementation(async (f) => files[f.path] ?? "");
+  vi.spyOn(app.vault, "cachedRead").mockImplementation(async (f) => files[f.path] ?? "");
   return app;
 }
 
@@ -71,7 +71,7 @@ describe("ManifestCache", () => {
     const cache = new ManifestCache(app, "schemas");
     await cache.load();
 
-    vi.spyOn(app.vault, "read").mockResolvedValue("---\nname: updated\n---");
+    vi.spyOn(app.vault, "cachedRead").mockResolvedValue("---\nname: updated\n---");
     const file = {
       path: "schemas/book/manifest.md",
       basename: "manifest",
@@ -80,6 +80,26 @@ describe("ManifestCache", () => {
     await cache.refresh(file);
 
     expect(cache.getByPath("schemas/book/manifest.md")?.data.name).toBe("updated");
+  });
+
+  it.each(["refresh", "delete"])("ignores an older read after %s", async (action) => {
+    const path = "schemas/book/manifest.md";
+    const app = makeApp({ [path]: "---\nname: current\n---" });
+    const file = app.vault.getFileByPath(path)!;
+    const cache = new ManifestCache(app, "schemas");
+    let finish!: (value: string) => void;
+    vi.spyOn(app.vault, "cachedRead").mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        })
+    );
+    const first = cache.refresh(file);
+    if (action === "refresh") await cache.refresh(file);
+    else cache.delete(path);
+    finish("---\nname: outdated\n---");
+    await first;
+    expect(cache.getByPath(path)?.data.name).toBe(action === "refresh" ? "current" : undefined);
   });
 
   it("refresh skips non-manifest files", async () => {

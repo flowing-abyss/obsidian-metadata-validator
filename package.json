@@ -38,26 +38,30 @@
   "keywords": [],
   "license": "MIT",
   "devDependencies": {
-    "@eslint/js": "^10.0.1",
-    "@eslint/json": "^1.2.0",
-    "@types/node": "^20.19.43",
-    "@vitest/coverage-v8": "^4.1.12",
+    "@types/node": "^22.20.8",
+    "@vitest/coverage-v8": "^5.1.2",
     "esbuild": "^0.28.2",
-    "eslint": "^10.17.0",
-    "eslint-plugin-obsidianmd": "^0.2.9",
-    "globals": "^17.15.0",
+    "eslint": "^9.39.5",
+    "eslint-plugin-obsidianmd": "^0.6.0",
+    "globals": "^17.15.1",
     "husky": "^9.1.7",
-    "jsdom": "^29.1.1",
-    "knip": "^6.55.0",
+    "jiti": "^2.7.0",
+    "jsdom": "^31.3.0",
+    "knip": "^6.59.0",
     "nano-staged": "^1.0.2",
-    "obsidian-test-mocks": "^1.1.1",
-    "prettier": "^3.10.2",
+    "obsidian-test-mocks": "^9.1.0",
+    "prettier": "^3.10.3",
     "tslib": "^2.9.1",
     "typescript": "^6.0.3",
-    "typescript-eslint": "^8.75.0",
-    "vitest": "^4.1.12"
+    "typescript-eslint": "^8.79.0",
+    "vitest": "^5.1.2"
   },
   "dependencies": {
     "obsidian": "latest"
+  },
+  "overrides": {
+    "@microsoft/eslint-plugin-sdl": {
+      "eslint-plugin-n": "^17.24.0"
+    }
   }
 }

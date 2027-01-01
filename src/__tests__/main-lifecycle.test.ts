@@ -40,6 +40,7 @@ describe("plugin startup cancellation", () => {
   function setup() {
     let ready!: () => Promise<void>;
     const app = {
+      viewRegistry: { registerView: vi.fn(), unregisterView: vi.fn() },
       workspace: {
         containerEl: document.body,
         iterateAllLeaves: vi.fn(),
@@ -128,12 +129,13 @@ describe("plugin startup cancellation", () => {
       .mockImplementation(() => {});
     await plugin.onload();
     plugin.settings.showFileExplorerBadges = true;
-    const file = { path: "note.md", basename: "note" } as TFile;
+    const file = { path: "note.md", basename: "note", extension: "md" } as TFile;
     const pending = (
       plugin as unknown as { validateAndUpdate(file: TFile): Promise<void> }
     ).validateAndUpdate(file);
     plugin.onunload();
     finish({
+      validatedPath: file.path,
       schema: { manifestPath: "schema.md" } as ResolvedSchema,
       results: [],
       moved: false,

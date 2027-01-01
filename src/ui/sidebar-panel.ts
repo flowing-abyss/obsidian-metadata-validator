@@ -41,6 +41,7 @@ interface VaultIssueGroup {
 export class SidebarPanel extends ItemView {
   private results: ValidationResult[] = [];
   private fileName = "";
+  private currentNote: HTMLElement | null = null;
   private onOpenCallback: (() => void) | null = null;
   private readonly onScanVault:
     ((onProgress?: (progress: VaultScanProgress) => void) => Promise<void>) | null;
@@ -79,9 +80,14 @@ export class SidebarPanel extends ItemView {
   }
 
   update(fileName: string, results: ValidationResult[]): void {
+    if (this.fileName === fileName && JSON.stringify(this.results) === JSON.stringify(results))
+      return;
     this.fileName = fileName;
     this.results = results;
-    this.render();
+    // A vault report may contain thousands of issues. Leave it and the focused controls intact.
+    if (!this.currentNote) return this.render();
+    this.currentNote.empty();
+    this.renderCurrentNoteSection(this.currentNote);
   }
 
   showVaultScan(report: VaultScanReport): void {
@@ -138,7 +144,8 @@ export class SidebarPanel extends ItemView {
       contentEl.createEl("hr", { cls: "mv-sidebar-divider" });
     }
 
-    this.renderCurrentNoteSection(contentEl);
+    this.currentNote = contentEl.createDiv("mv-current-note");
+    this.renderCurrentNoteSection(this.currentNote);
 
     if (this.vaultScan) {
       contentEl.createEl("hr", { cls: "mv-sidebar-divider" });
@@ -387,6 +394,7 @@ export class SidebarPanel extends ItemView {
   }
 
   async onClose(): Promise<void> {
+    this.currentNote = null;
     this.contentEl.empty();
   }
 

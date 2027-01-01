@@ -1,5 +1,5 @@
-import { type App, Component, Events, type EventRef, TFile } from "obsidian";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { type App, Events, type EventRef, TFile } from "obsidian";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { SchemaResolver } from "../../schema/resolver";
 import type { PluginSettings } from "../../settings";
 import type { ManifestField, ResolvedSchema } from "../../types";
@@ -128,42 +128,12 @@ function rightClick(target: Element): { down: MouseEvent; menu: MouseEvent } {
 }
 
 describe("BasesDecorator", () => {
-  // obsidian-test-mocks 1.1.1 installs these getters as methods. Match Obsidian's
-  // actual Node.doc / Node.win properties while exercising window ownership.
-  const originalDoc = Object.getOwnPropertyDescriptor(Node.prototype, "doc")!;
-  const originalWin = Object.getOwnPropertyDescriptor(Node.prototype, "win")!;
-  beforeAll(() => {
-    Object.defineProperties(Node.prototype, {
-      doc: {
-        configurable: true,
-        get(this: Node) {
-          return this.ownerDocument ?? document;
-        },
-      },
-      win: {
-        configurable: true,
-        get(this: Node) {
-          return (this.ownerDocument ?? document).defaultView;
-        },
-      },
-    });
-  });
-  afterAll(() => {
-    Object.defineProperties(Node.prototype, { doc: originalDoc, win: originalWin });
-  });
-
   beforeEach(() => {
     document.body.innerHTML = "";
     vi.clearAllMocks();
     vi.spyOn(window, "requestAnimationFrame").mockImplementation((callback) => {
       callback(0);
       return 1;
-    });
-    // The mock only drops its EventRef array on unload. Supply Obsidian's real
-    // unregister behavior so these tests can detect leaked workspace handlers.
-    vi.spyOn(Component.prototype, "registerEvent").mockImplementation(function (ref) {
-      const eventRef = ref as EventRef & { e: Events };
-      this.register(() => eventRef.e.offref(ref));
     });
   });
 

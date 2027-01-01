@@ -7,6 +7,19 @@ describe("DescriptionHelp", () => {
     document.body.replaceChildren();
   });
 
+  it("preserves help and focus state across unchanged row redraws", () => {
+    const help = new DescriptionHelp();
+    help.load();
+    const button = document.body.createEl("button");
+    help.bind(button, "Description.", "Status", true);
+    button.click();
+    const tooltip = document.querySelector(".mv-description-popover");
+    expect(tooltip).not.toBeNull();
+    help.bind(button, "Description.", "Status", true);
+    expect(document.querySelector(".mv-description-popover")).toBe(tooltip);
+    help.unload();
+  });
+
   it("supports pinned help, Escape, and cleanup without interpreting HTML", () => {
     const help = new DescriptionHelp();
     help.load();

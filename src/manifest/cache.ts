@@ -3,6 +3,7 @@ import { parseManifest } from "./parser";
 import type { Manifest, RulesFile } from "../types";
 
 export class ManifestCache {
+  private readonly reads = new Map<string, symbol>();
   private manifests: Map<string, Manifest> = new Map();
   private rulesFiles: Map<string, RulesFile> = new Map();
   private readonly app: App;
@@ -14,12 +15,17 @@ export class ManifestCache {
   }
 
   async load(): Promise<void> {
+    this.reads.clear();
     this.manifests.clear();
     this.rulesFiles.clear();
     const files = this.app.vault.getMarkdownFiles();
     const schemaFiles = files.filter((f) => this.isManifestFile(f) || this.isRulesFile(f));
 
     await Promise.all(schemaFiles.map((file) => this.refresh(file)));
+  }
+
+  isSchemaPath(path: string): boolean {
+    return path.startsWith(this.schemasRoot + "/") && /\/(manifest|rules)\.md$/.test(path);
   }
 
   isManifestFile(file: TFile): boolean {
@@ -62,28 +68,35 @@ export class ManifestCache {
       .sort((a, b) => a.folderPath.split("/").length - b.folderPath.split("/").length);
   }
 
-  async refresh(file: TFile): Promise<void> {
-    if (this.isManifestFile(file)) {
-      const content = await this.app.vault.read(file);
+  async refresh(file: TFile): Promise<boolean> {
+    const path = file.path;
+    if (!this.isSchemaPath(path)) return false;
+    const token = Symbol();
+    this.reads.set(path, token);
+    try {
+      const content = await this.app.vault.cachedRead(file);
+      if (this.reads.get(path) !== token || file.path !== path) return false;
       const data = parseManifest(content);
-      const folderPath = file.path.replace(/\/manifest\.md$/, "");
-      this.manifests.set(file.path, { path: file.path, folderPath, data });
-      return;
-    }
-    if (this.isRulesFile(file)) {
-      const content = await this.app.vault.read(file);
-      const data = parseManifest(content);
-      this.rulesFiles.set(file.path, {
-        path: file.path,
-        folderPath: file.path.replace(/\/rules\.md$/, ""),
-        name: typeof data.name === "string" ? data.name : undefined,
-        rules: Array.isArray(data.rules) ? data.rules : [],
-        parseError: data.parseError,
-      });
+      const folderPath = path.slice(0, path.lastIndexOf("/"));
+      if (this.isManifestFile(file)) {
+        this.manifests.set(path, { path, folderPath, data });
+      } else {
+        this.rulesFiles.set(path, {
+          path,
+          folderPath,
+          name: typeof data.name === "string" ? data.name : undefined,
+          rules: Array.isArray(data.rules) ? data.rules : [],
+          parseError: data.parseError,
+        });
+      }
+      return true;
+    } finally {
+      if (this.reads.get(path) === token) this.reads.delete(path);
     }
   }
 
   delete(filePath: string): void {
+    this.reads.delete(filePath);
     this.manifests.delete(filePath);
     this.rulesFiles.delete(filePath);
   }

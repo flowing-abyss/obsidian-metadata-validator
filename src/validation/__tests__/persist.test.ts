@@ -62,7 +62,25 @@ describe("persistEngineChanges", () => {
     });
     expect(written).toBe(true);
     expect(latest).toEqual({ tags: ["a", "b"], other: 1 });
-    expect(mark).toHaveBeenCalledWith("n.md");
+    expect(mark).toHaveBeenCalledWith(file, JSON.stringify({ tags: ["a", "b"] }));
+  });
+
+  it("does not overwrite a newer value of the same property or mark a skipped write", async () => {
+    const latest = { status: "new" };
+    const { app } = makeApp(latest);
+    const mark = vi.fn();
+    const written = await persistEngineChanges({
+      app,
+      file,
+      schema,
+      results: [fixed],
+      before: { status: "old" },
+      after: { status: "fixed" },
+      selfWrites: { mark },
+    });
+    expect(latest.status).toBe("new");
+    expect(written).toBe(false);
+    expect(mark).not.toHaveBeenCalled();
   });
 
   it("does nothing without auto-fixed results", async () => {
@@ -71,5 +89,27 @@ describe("persistEngineChanges", () => {
       await persistEngineChanges({ app, file, schema, results: [], before: {}, after: { x: 1 } })
     ).toBe(false);
     expect(processFrontMatter).not.toHaveBeenCalled();
+  });
+  it("rechecks the run inside the atomic write callback", async () => {
+    const latest = { status: "old" };
+    const { app, processFrontMatter } = makeApp(latest);
+    let valid = true;
+    processFrontMatter.mockImplementationOnce(async (_file, edit) => {
+      valid = false;
+      edit(latest);
+    });
+    const results = [fixed];
+    const written = await persistEngineChanges({
+      app,
+      file,
+      schema,
+      results,
+      before: { status: "old" },
+      after: { status: "derived" },
+      isCurrent: () => valid,
+    });
+    expect(latest.status).toBe("old");
+    expect(written).toBe(false);
+    expect(results.some((result) => result.autoFixed)).toBe(false);
   });
 });

@@ -2,34 +2,21 @@
  * BasesValidator — decorates Bases table cells that fail schema validation
  * with a subtle box-shadow border (mv-bases-error / mv-bases-warning).
  *
- * Reuses ValidationEngine and SchemaResolver. A per-file result cache
- * (filePath → { fmHash, results }) avoids redundant validation calls.
+ * Uses the same validation results as the Properties editor.
  * Tooltip on mouseenter reuses showValidatorTooltip from validator-tooltip.ts.
  */
 import { type App, Component, TFile } from "obsidian";
-import type { SchemaResolver } from "../schema/resolver";
 import type { PluginSettings } from "../settings";
 import type { ValidationResult } from "../types";
-import type { ValidationEngine } from "../validation/engine";
-import { sanitizeFrontmatter } from "../validation/frontmatter";
+import type { DisplayValidation } from "./display-validation";
 import { resolveBasesFilePath } from "./bases-file";
 import type { showValidatorTooltip as showValidatorTooltipType } from "./validator-tooltip";
 import { isHtmlElement, watchWorkspaceDocuments } from "./workspace-documents";
 
-interface CachedResult {
-  fmHash: string;
-  results: ValidationResult[];
-}
-
 export class BasesValidator {
   private component: Component | null = null;
   private documents: ReadonlySet<Document> = new Set();
-  private readonly app: App;
-  private readonly resolver: SchemaResolver;
-  private readonly engine: ValidationEngine;
-  private readonly settings: PluginSettings;
   private debounceTimer: ReturnType<typeof window.setTimeout> | null = null;
-  private readonly resultCache = new Map<string, CachedResult>();
   private pendingFullDecorate = false;
   private readonly pendingFilePaths = new Set<string>();
   private readonly pendingRows = new Set<HTMLElement>();
@@ -45,16 +32,10 @@ export class BasesValidator {
   >();
 
   constructor(
-    app: App,
-    resolver: SchemaResolver,
-    engine: ValidationEngine,
-    settings: PluginSettings
-  ) {
-    this.app = app;
-    this.resolver = resolver;
-    this.engine = engine;
-    this.settings = settings;
-  }
+    private readonly app: App,
+    private readonly display: DisplayValidation,
+    private readonly settings: PluginSettings
+  ) {}
 
   attach(): void {
     if (this.component) return;
@@ -67,8 +48,7 @@ export class BasesValidator {
     });
     component.registerEvent(
       this.app.metadataCache.on("changed", (file: TFile) => {
-        this.resultCache.delete(file.path);
-        this.scheduleFile(file.path);
+        if (file.extension === "md") this.scheduleFile(file.path);
       })
     );
   }
@@ -131,12 +111,17 @@ export class BasesValidator {
     this.debounceTimer = null;
     this.resetPendingDecorations();
     component?.unload();
-    this.resultCache.clear();
+    this.display.clear();
+  }
+
+  refresh(): void {
+    this.display.clear();
+    if (this.component) this.scheduleFullDecorate();
   }
 
   /** Invalidate cached results for a specific file path. */
   invalidate(filePath: string): void {
-    this.resultCache.delete(filePath);
+    this.display.invalidate(filePath);
   }
 
   /** Remove all indicator classes and tooltip listeners from the DOM. */
@@ -160,7 +145,8 @@ export class BasesValidator {
     this.scheduleFlush();
   }
 
-  private scheduleFile(filePath: string): void {
+  scheduleFile(filePath: string): void {
+    if (!this.component) return;
     if (!this.pendingFullDecorate) this.pendingFilePaths.add(filePath);
     this.scheduleFlush();
   }
@@ -174,8 +160,8 @@ export class BasesValidator {
 
   private scheduleFlush(): void {
     if (!this.component) return;
-    if (this.debounceTimer) window.clearTimeout(this.debounceTimer);
-    this.debounceTimer = window.setTimeout(() => void this.flushScheduledDecorations(), 50);
+    if (this.debounceTimer === null)
+      this.debounceTimer = window.setTimeout(() => void this.flushScheduledDecorations(), 50);
   }
 
   private async flushScheduledDecorations(): Promise<void> {
@@ -183,7 +169,7 @@ export class BasesValidator {
     if (!component) return;
     this.debounceTimer = null;
     const fullDecorate = this.pendingFullDecorate;
-    const filePaths = Array.from(this.pendingFilePaths);
+    const filePaths = new Set(this.pendingFilePaths);
     const rows = new Set(this.pendingRows);
     this.resetPendingDecorations();
 
@@ -193,11 +179,11 @@ export class BasesValidator {
     }
 
     if (!this.settings.showBasesErrors) return;
-    if (filePaths.length > 0) {
+    if (filePaths.size > 0) {
       for (const doc of this.documents) {
         for (const row of doc.querySelectorAll<HTMLElement>(".bases-view .bases-tr")) {
           const filePath = this.resolveFilePath(row);
-          if (filePath && filePaths.includes(filePath)) rows.add(row);
+          if (filePath && filePaths.has(filePath)) rows.add(row);
         }
       }
     }
@@ -257,27 +243,14 @@ export class BasesValidator {
         continue;
       }
 
-      const cache = this.app.metadataCache.getFileCache(file);
-      const frontmatter = sanitizeFrontmatter(cache?.frontmatter);
-
-      const schema = this.resolver.resolveForNote(file, frontmatter);
-      if (!schema) {
+      const entry = this.display.get(file);
+      if (!entry.schema) {
         this.clearRow(row);
         continue;
       }
 
-      const fmHash = JSON.stringify(frontmatter);
-      const cached = this.resultCache.get(filePath);
-      let results: ValidationResult[];
-      if (cached && cached.fmHash === fmHash) {
-        results = cached.results;
-      } else {
-        results = await this.engine.validate(file, frontmatter, schema, { skipRules: true });
-        if (!this.isActive(component, row.ownerDocument)) continue;
-        const current = sanitizeFrontmatter(this.app.metadataCache.getFileCache(file)?.frontmatter);
-        if (JSON.stringify(current) !== fmHash) continue;
-        this.resultCache.set(filePath, { fmHash, results });
-      }
+      const results = await entry.results;
+      if (!this.isActive(component, row.ownerDocument) || !this.display.isCurrent(entry)) continue;
 
       // The row can be recycled while async validation is running. A mutation
       // event will schedule its new contents; do not decorate stale data now.

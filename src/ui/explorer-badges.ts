@@ -12,7 +12,8 @@ export class ExplorerBadges {
   private readonly badgeMap: Map<string, BadgeStatus> = new Map();
 
   setStatus(filePath: string, status: BadgeStatus): void {
-    this.badgeMap.set(filePath, status);
+    if (status === "none") this.badgeMap.delete(filePath);
+    else this.badgeMap.set(filePath, status);
   }
 
   clearAll(): void {
@@ -20,10 +21,15 @@ export class ExplorerBadges {
     Array.from(activeDocument.querySelectorAll(`.${BADGE_CLASS}`)).forEach((el) => el.remove());
   }
 
-  render(): void {
+  render(path?: string): void {
     // In different Obsidian versions data-path may be on the title element itself
     // or on a parent .nav-file / .tree-item ancestor. Try both.
-    const fileItems = Array.from(activeDocument.querySelectorAll<HTMLElement>(".nav-file-title"));
+    const selector = path ? `[data-path="${CSS.escape(path)}"]` : "";
+    const fileItems = Array.from(
+      activeDocument.querySelectorAll<HTMLElement>(
+        selector ? `.nav-file-title${selector}, ${selector} .nav-file-title` : ".nav-file-title"
+      )
+    );
     for (const item of fileItems) {
       const filePath =
         item.getAttribute("data-path") ??
@@ -41,7 +47,7 @@ export class ExplorerBadges {
       const targetClass = `${BADGE_CLASS} ${STATUS_CLASS[status]}`;
       if (existing) {
         // Only update the class — avoids DOM removal + insertion
-        existing.className = targetClass;
+        if (existing.className !== targetClass) existing.className = targetClass;
       } else {
         const badge = item.createSpan();
         badge.className = targetClass;

@@ -1,16 +1,8 @@
-import { Component, Events, type EventRef, type Workspace } from "obsidian";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { Component, Events, type Workspace } from "obsidian";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { watchWorkspaceDocuments } from "../workspace-documents";
 
 const components: Component[] = [];
-
-beforeEach(() => {
-  // obsidian-test-mocks omits EventRef cleanup from Component.unload.
-  vi.spyOn(Component.prototype, "registerEvent").mockImplementation(function (ref) {
-    const eventRef = ref as EventRef & { e: Events };
-    this.register(() => eventRef.e.offref(ref));
-  });
-});
 
 afterEach(() => {
   components.splice(0).forEach((component) => component.unload());

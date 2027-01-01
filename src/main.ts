@@ -2,11 +2,12 @@ import { Menu, Notice, Plugin, TAbstractFile, TFile, WorkspaceLeaf } from "obsid
 import { ManifestCache } from "./manifest/cache";
 import { SchemaResolver } from "./schema/resolver";
 import { DEFAULT_SETTINGS, MetadataValidatorSettingTab, type PluginSettings } from "./settings";
-import type { ValidationResult } from "./types";
+import type { ResolvedSchema, ValidationResult } from "./types";
 import type { BasesDecorator as BasesDecoratorType } from "./ui/bases-decorator";
 import type { BasesValidator as BasesValidatorType } from "./ui/bases-validator";
 import { ContextMenuModal } from "./ui/context-menu-modal";
 import { CssInjector } from "./ui/css-injector";
+import { DisplayValidation } from "./ui/display-validation";
 import { PropertyDecorator } from "./ui/decorator";
 import { ExplorerBadges } from "./ui/explorer-badges";
 import { registerKeyboardPropertiesCommand } from "./commands/keyboard-properties";
@@ -35,6 +36,7 @@ export default class MetadataValidatorPlugin extends Plugin {
   cache!: ManifestCache;
   resolver!: SchemaResolver;
   private engine!: ValidationEngine;
+  private display!: DisplayValidation;
   cssInjector!: CssInjector;
   decorator!: PropertyDecorator;
   badges!: ExplorerBadges;
@@ -56,6 +58,9 @@ export default class MetadataValidatorPlugin extends Plugin {
   private readonly selfWrites = new SelfWrites();
   /** Frontmatter hash at the last validation, so a body-only edit is not validated again */
   private readonly lastValidatedHash = new Map<string, string>();
+  private validations = new WeakMap<TFile, symbol>();
+  private schemaRevision = 0;
+  private reloadId = 0;
   /** While the vault auto-fix runs, per-file change events are ignored (it redraws at the end) */
   private batchRunning = false;
   private lastUiYield = 0;
@@ -72,13 +77,23 @@ export default class MetadataValidatorPlugin extends Plugin {
     this.resolver = new SchemaResolver(this.cache);
     this.engine = new ValidationEngine(this.app, this.settings);
     this.cssInjector = new CssInjector(this.settings);
-    this.decorator = new PropertyDecorator(this.app, this.resolver, this.engine, this.settings);
+    this.display = new DisplayValidation(this.app, this.resolver, this.engine);
+    this.decorator = new PropertyDecorator(
+      this.app,
+      this.display,
+      this.settings,
+      (file, schema, results) => {
+        if (schema)
+          appendLegacyEnforceFolderWarning(results, schema.enforce_folder, schema.manifestPath);
+        this.publishResults(file, schema, results);
+      }
+    );
     this.badges = new ExplorerBadges();
     this.changeScheduler = new ChangeScheduler(
       (file) => {
         // The setting may have been turned off, or the note deleted, while pending
-        if (!this.settings.enableOnSave) return;
-        if (this.app.vault.getAbstractFileByPath(file.path) !== file) return;
+        if (this.batchRunning || !this.settings.enableOnSave) return;
+        if (this.app.vault.getFileByPath(file.path) !== file) return;
         // A body-only edit leaves the frontmatter as it was last validated: nothing to do
         if (this.lastValidatedHash.get(file.path) === this.frontmatterHash(file)) return;
         this.validateAndUpdate(file).catch((error: unknown) => {
@@ -90,8 +105,8 @@ export default class MetadataValidatorPlugin extends Plugin {
     this.register(() => this.changeScheduler.dispose());
     this.backlinkScheduler = new ChangeScheduler(
       (file) => {
-        if (!this.settings.revalidateBacklinks) return;
-        if (this.app.vault.getAbstractFileByPath(file.path) !== file) return;
+        if (this.batchRunning || !this.settings.revalidateBacklinks) return;
+        if (this.app.vault.getFileByPath(file.path) !== file) return;
         this.validateAndUpdate(file).catch((error: unknown) => {
           console.error(`[MetadataValidator] Failed to revalidate "${file.path}"`, error);
         });
@@ -112,7 +127,7 @@ export default class MetadataValidatorPlugin extends Plugin {
           leaf,
           () => {
             const file = this.app.workspace.getActiveFile();
-            if (file) void this.validateAndUpdate(file);
+            if (file?.extension === "md") void this.validateAndUpdate(file);
           },
           async (onProgress) => {
             const report = await this.scanVaultForSidebar(onProgress);
@@ -159,7 +174,7 @@ export default class MetadataValidatorPlugin extends Plugin {
       name: "Edit schema for current note",
       callback: () => {
         const file = this.app.workspace.getActiveFile();
-        if (!file) return;
+        if (!file || !this.isNote(file)) return;
         const fm = (this.app.metadataCache.getFileCache(file)?.frontmatter ?? {}) as Record<
           string,
           unknown
@@ -197,77 +212,78 @@ export default class MetadataValidatorPlugin extends Plugin {
       // Start DOM decoration
       this.decorator.attach();
 
-      // Register vault event watchers
       this.registerEvent(
-        this.app.vault.on("modify", async (file: TAbstractFile) => {
-          if (file instanceof TFile && this.isSchemaFile(file)) {
-            await this.cache.refresh(file);
-            this.resolver.rebuild();
-            this.settingTab.refreshTree();
-            // Schema changed — discard stale icons and cached results so the
-            // active note is re-decorated with the new field definitions.
-            const active = this.app.workspace.getActiveFile();
-            if (active) this.decorator.invalidate(active.path);
-            this.decorator.clearIcons();
-            this.decorator.decorateNow();
-            if (active) await this.validateAndUpdate(active);
-          }
+        this.app.vault.on("modify", (file) => {
+          if (file instanceof TFile && this.isSchemaFile(file)) void this.refreshSchema(file);
         })
       );
 
       this.registerEvent(
-        this.app.metadataCache.on("changed", (file: TFile) => {
-          if (file.path.startsWith(this.settings.schemasRoot + "/")) return;
-          // The vault auto-fix redraws everything once at the end
+        this.app.metadataCache.on("changed", (file, _data, cache) => {
+          if (!this.isNote(file)) return;
+          const hash = JSON.stringify(sanitizeFrontmatter(cache.frontmatter));
+          this.display.invalidate(file.path, hash);
+          const ownWrite = this.selfWrites.consume(file, hash);
           if (this.batchRunning) return;
-          // Echo of our own write: the note was just validated, nothing else changed
-          if (this.selfWrites.consume(file.path)) {
-            this.decorator.decorateNow();
-            return;
-          }
-          bumpSourceRevision();
-          // Deferred: lets a burst of writes (the user's, or another plugin's
-          // multi-step transaction) finish before we validate and auto-fix.
-          // The decorator keeps its own frontmatter hash, so a body-only edit is a cache hit.
-          if (this.settings.enableOnSave) this.changeScheduler.schedule(file);
-          // Re-decorate so validator icons reflect the updated value immediately.
-          // MutationObserver alone is not reliable here: Obsidian sometimes updates
-          // property values in-place (no childList mutation) rather than removing and
-          // re-adding the .metadata-property element.
-          this.decorator.decorateNow();
-        })
-      );
 
-      this.registerEvent(
-        this.app.vault.on("delete", (file: TAbstractFile) => {
           bumpSourceRevision();
-          this.lastValidatedHash.delete(file.path);
-          if (file instanceof TFile && this.isSchemaFile(file)) {
-            this.cache.delete(file.path);
-            this.resolver.rebuild();
+          this.refreshLinkTargets(file.path);
+          if (ownWrite) this.lastValidatedHash.set(file.path, hash);
+          else if (this.lastValidatedHash.get(file.path) !== hash && this.settings.enableOnSave) {
+            this.changeScheduler.schedule(file);
+          }
+          // Native Properties can update the value without replacing its DOM node.
+          if (this.app.workspace.getActiveFile() === file && !this.decorator.matches(file, hash)) {
+            this.decorator.schedule();
           }
         })
       );
 
       this.registerEvent(
-        this.app.vault.on("rename", (file: TAbstractFile, oldPath: string) => {
+        this.app.vault.on("delete", (file) => {
           bumpSourceRevision();
-          this.selfWrites.rename(oldPath, file.path);
-          const hash = this.lastValidatedHash.get(oldPath);
-          this.lastValidatedHash.delete(oldPath);
-          if (hash !== undefined) this.lastValidatedHash.set(file.path, hash);
+          this.refreshLinkTargets(file.path);
+          this.forgetPath(file.path);
+          if (file instanceof TFile) {
+            this.validations.delete(file);
+            if (this.isSchemaFile(file)) {
+              this.cache.delete(file.path);
+              this.schemasChanged();
+            }
+          }
         })
       );
 
       this.registerEvent(
-        this.app.vault.on("create", () => {
+        this.app.vault.on("rename", (file, oldPath) => {
           bumpSourceRevision();
+          this.refreshLinkTargets(oldPath);
+          this.refreshLinkTargets(file.path);
+          this.forgetPath(oldPath);
+          if (!(file instanceof TFile)) return;
+          const wasSchema = this.cache.isSchemaPath(oldPath);
+          if (wasSchema) this.cache.delete(oldPath);
+          if (this.isSchemaFile(file)) void this.refreshSchema(file);
+          else if (wasSchema) this.schemasChanged();
+          else if (this.app.workspace.getActiveFile() === file) this.decorator.decorateNow();
+        })
+      );
+
+      this.registerEvent(
+        this.app.vault.on("create", (file) => {
+          bumpSourceRevision();
+          this.refreshLinkTargets(file.path);
+          if (file instanceof TFile && this.isSchemaFile(file)) void this.refreshSchema(file);
         })
       );
 
       this.registerEvent(
         this.app.workspace.on("file-open", async (file: TFile | null) => {
-          if (!file) return;
+          if (!file || file.extension !== "md") {
+            this.decorator.decorateNow();
+            this.updateSidebarPanel("", []);
+            return;
+          }
           // Decorate immediately — no debounce — so icons appear on first paint
           this.decorator.decorateNow();
           if (this.settings.enableOnOpen) {
@@ -497,12 +513,7 @@ export default class MetadataValidatorPlugin extends Plugin {
       void import("./ui/bases-validator").then(
         (mod: { BasesValidator: typeof BasesValidatorType }) => {
           if (generation !== this.loadGeneration) return;
-          this.basesValidator = new mod.BasesValidator(
-            this.app,
-            this.resolver,
-            this.engine,
-            this.settings
-          );
+          this.basesValidator = new mod.BasesValidator(this.app, this.display, this.settings);
           if (this.settings.showBasesErrors) this.basesValidator.attach();
           this.register(() => this.basesValidator?.detach());
         }
@@ -513,7 +524,7 @@ export default class MetadataValidatorPlugin extends Plugin {
       // restarted, so we must do this explicitly after layout is ready.
       const activeFile = this.app.workspace.getActiveFile();
       this.decorator.decorateNow();
-      if (activeFile && this.settings.enableOnOpen) {
+      if (activeFile?.extension === "md" && this.settings.enableOnOpen) {
         await this.validateAndUpdate(activeFile);
       }
     });
@@ -524,6 +535,7 @@ export default class MetadataValidatorPlugin extends Plugin {
       this.basesValidator?.attach();
     } else {
       this.basesValidator?.detach();
+      this.decorator.decorateNow();
     }
   }
 
@@ -534,14 +546,73 @@ export default class MetadataValidatorPlugin extends Plugin {
     this.badges?.clearAll();
   }
 
+  private refreshLinkTargets(path: string): void {
+    if (this.batchRunning) return;
+    for (const source of this.display.invalidateLinksTo(path)) {
+      if (this.validations.delete(source) && this.settings.enableOnSave) {
+        this.lastValidatedHash.delete(source.path);
+        this.changeScheduler.schedule(source);
+      }
+      if (this.app.workspace.getActiveFile() === source) this.decorator.schedule();
+      this.basesValidator?.scheduleFile(source.path);
+    }
+  }
+
+  private forgetPath(path: string): void {
+    this.lastValidatedHash.delete(path);
+    this.lastManifestByPath.delete(path);
+    this.badges.setStatus(path, "none");
+    this.display.invalidate(path);
+  }
+
+  private async refreshSchema(file: TFile): Promise<void> {
+    this.schemaRevision++;
+    const generation = this.loadGeneration;
+    const cache = this.cache;
+    try {
+      const refreshed = await cache.refresh(file);
+      if (!refreshed || generation !== this.loadGeneration || this.cache !== cache) return;
+      this.schemasChanged();
+      const active = this.app.workspace.getActiveFile();
+      if (active?.extension === "md" && this.settings.enableOnSave && !this.batchRunning) {
+        this.changeScheduler.schedule(active);
+      }
+    } catch (error) {
+      console.error(`[MetadataValidator] Could not refresh "${file.path}"`, error);
+    }
+  }
+
   async reloadSchemas(): Promise<void> {
-    // Create fresh cache with (potentially updated) schemasRoot
-    this.cache = new ManifestCache(this.app, this.settings.schemasRoot);
-    await this.cache.load();
-    // Update the resolver's cache reference in-place (decorator still points to same resolver)
-    this.resolver.setCache(this.cache);
+    const generation = this.loadGeneration;
+    const id = ++this.reloadId;
+    const cache = new ManifestCache(this.app, this.settings.schemasRoot);
+    // A schema event may reach the live cache while its replacement is loading.
+    let revision: number;
+    do {
+      revision = this.schemaRevision;
+      await cache.load();
+      if (generation !== this.loadGeneration || id !== this.reloadId) return;
+    } while (revision !== this.schemaRevision);
+    this.cache = cache;
+    this.resolver.setCache(cache);
+    this.schemasChanged();
+  }
+
+  private schemasChanged(): void {
+    this.schemaRevision++;
     this.resolver.rebuild();
-    this.settingTab?.refreshTree();
+    this.settingTab.refreshTree();
+    this.refreshValidation();
+  }
+
+  refreshValidation(): void {
+    this.validations = new WeakMap();
+    this.lastValidatedHash.clear();
+    bumpSourceRevision();
+    this.display.clear();
+    this.decorator.clearIcons();
+    this.decorator.decorateNow();
+    this.basesValidator?.decorateNow();
   }
 
   /** manifest.md or rules.md inside the schemas folder */
@@ -556,31 +627,66 @@ export default class MetadataValidatorPlugin extends Plugin {
     );
   }
 
+  private isNote(file: TFile): boolean {
+    const root = this.settings.schemasRoot.replace(/\/+$/, "");
+    return file.extension === "md" && !file.path.startsWith(root + "/");
+  }
+
   private async validateAndUpdate(file: TFile): Promise<void> {
+    if (!this.isNote(file)) return;
     const generation = this.loadGeneration;
     const previousPath = file.path;
     const hashBefore = this.frontmatterHash(file);
-    const { schema, results, moved, written } = await validateNote(
-      {
-        app: this.app,
-        resolver: this.resolver,
-        engine: this.engine,
-        writeBudget: this.writeBudget,
-        selfWrites: this.selfWrites,
-      },
-      file
-    );
-    if (generation !== this.loadGeneration) return;
+    const token = Symbol();
+    this.validations.set(file, token);
+    const isCurrent = () =>
+      generation === this.loadGeneration &&
+      this.validations.get(file) === token &&
+      this.frontmatterHash(file) === hashBefore;
+    let outcome;
+    try {
+      outcome = await validateNote(
+        {
+          app: this.app,
+          resolver: this.resolver,
+          engine: this.engine,
+          isCurrent,
+          writeBudget: this.writeBudget,
+          selfWrites: this.selfWrites,
+        },
+        file
+      );
+      if (
+        generation !== this.loadGeneration ||
+        this.validations.get(file) !== token ||
+        file.path !== outcome.validatedPath
+      )
+        return;
+    } finally {
+      if (this.validations.get(file) === token) this.validations.delete(file);
+    }
+    const { schema, results, moved, written } = outcome;
+    const currentHash = this.frontmatterHash(file);
+    if (!written && currentHash !== hashBefore) return;
     const previousHash = this.lastValidatedHash.get(previousPath);
-    this.lastValidatedHash.delete(previousPath);
-    this.lastValidatedHash.set(file.path, hashBefore);
-    // Icons must reflect the post-fix state; the display cache is keyed by frontmatter only
-    this.decorator.invalidate(file.path);
+    // A self-write event can precede this continuation. It owns the post-write hash.
+    if (!written) {
+      this.lastValidatedHash.set(file.path, hashBefore);
+      if (this.app.workspace.getActiveFile() === file) {
+        this.decorator.showResults(file, hashBefore, schema, results);
+      } else if (this.display.has(file.path)) {
+        this.display.store(file, hashBefore, schema, Promise.resolve(results));
+      }
+      if (this.display.has(file.path)) this.basesValidator?.scheduleFile(file.path);
+    } else if (currentHash === hashBefore) {
+      this.lastValidatedHash.delete(file.path);
+    }
+    if (currentHash === hashBefore) this.publishResults(file, schema, results);
 
     if (!schema) {
-      this.lastManifestByPath.delete(previousPath);
-      this.badges.setStatus(file.path, "none");
-      this.updateSidebarPanel(file.basename, []);
+      if (this.lastManifestByPath.delete(previousPath) && this.settings.revalidateBacklinks) {
+        this.scheduleDependents(file);
+      }
       return;
     }
 
@@ -602,17 +708,24 @@ export default class MetadataValidatorPlugin extends Plugin {
     if ((changedType || changedContent || written) && this.settings.revalidateBacklinks) {
       this.scheduleDependents(file);
     }
+  }
 
-    const errors = results.filter((r) => !r.autoFixed && r.severity === "error");
-    const warnings = results.filter((r) => !r.autoFixed && r.severity === "warning");
-    this.badges.setStatus(
-      file.path,
-      errors.length > 0 ? "error" : warnings.length > 0 ? "warning" : "valid"
-    );
-    if (this.settings.showFileExplorerBadges) this.badges.render();
-    this.decorator.decorateNow();
-
-    this.updateSidebarPanel(file.basename, results);
+  private publishResults(
+    file: TFile,
+    schema: ResolvedSchema | null,
+    results: ValidationResult[]
+  ): void {
+    const status = !schema
+      ? "none"
+      : results.some((r) => !r.autoFixed && r.severity === "error")
+        ? "error"
+        : results.some((r) => !r.autoFixed && r.severity === "warning")
+          ? "warning"
+          : "valid";
+    this.badges.setStatus(file.path, status);
+    if (this.settings.showFileExplorerBadges) this.badges.render(file.path);
+    if (this.app.workspace.getActiveFile() === file)
+      this.updateSidebarPanel(file.basename, results);
   }
 
   /**
@@ -620,19 +733,23 @@ export default class MetadataValidatorPlugin extends Plugin {
    * Notes that merely mention it, or whose schema has no such rules, are left alone.
    */
   private scheduleDependents(file: TFile): void {
-    const cache = this.app.metadataCache as unknown as {
-      getBacklinksForFile?: (f: TFile) => { data?: unknown } | null;
+    // Prefer the indexed lookup when available. The public link graph is the fallback.
+    const cache = this.app.metadataCache as typeof this.app.metadataCache & {
+      getBacklinksForFile?: (file: TFile) => { data?: unknown } | null;
     };
-    const data = cache.getBacklinksForFile?.(file)?.data;
-    const paths: string[] =
+    const data =
+      "getBacklinksForFile" in cache ? cache.getBacklinksForFile?.(file)?.data : undefined;
+    const paths =
       data instanceof Map
         ? Array.from(data.keys()).filter((k): k is string => typeof k === "string")
         : data && typeof data === "object"
           ? Object.keys(data)
-          : [];
+          : Object.keys(cache.resolvedLinks).filter(
+              (path) => cache.resolvedLinks[path]?.[file.path]
+            );
     for (const path of paths) {
-      const target = this.app.vault.getAbstractFileByPath(path);
-      if (!(target instanceof TFile) || target.extension !== "md" || target === file) continue;
+      const target = this.app.vault.getFileByPath(path);
+      if (!target || target.extension !== "md" || target === file) continue;
       const frontmatter = sanitizeFrontmatter(
         this.app.metadataCache.getFileCache(target)?.frontmatter
       );
@@ -678,9 +795,7 @@ export default class MetadataValidatorPlugin extends Plugin {
   private async scanVaultForSidebar(
     onProgress?: (progress: VaultScanProgress) => void
   ): Promise<VaultScanReport> {
-    const files = this.app.vault
-      .getMarkdownFiles()
-      .filter((file) => !file.path.startsWith(this.settings.schemasRoot + "/"));
+    const files = this.app.vault.getMarkdownFiles().filter((file) => this.isNote(file));
 
     onProgress?.({ processed: 0, total: files.length });
     await this.yieldScanProgressUi(true);
@@ -742,38 +857,48 @@ export default class MetadataValidatorPlugin extends Plugin {
   }
 
   private async applyAutoFixesAcrossVault(): Promise<void> {
-    await this.reloadSchemas();
+    if (this.batchRunning) return;
+    const generation = this.loadGeneration;
     const progress = new ProgressNotice("Applying auto-fix");
     this.batchRunning = true;
 
     try {
+      await this.reloadSchemas();
+      if (generation !== this.loadGeneration) {
+        progress.finish("Auto-fix stopped.");
+        return;
+      }
+      const revision = this.schemaRevision;
+      const isActive = () => generation === this.loadGeneration && revision === this.schemaRevision;
       const summary = await applyVaultAutoFixes({
         app: this.app,
         schemasRoot: this.settings.schemasRoot,
         resolver: this.resolver,
         engine: this.engine,
         selfWrites: this.selfWrites,
+        isActive,
         onFileProcessed: ({ previousPath, filePath, status }) => {
           if (previousPath !== filePath) this.badges.setStatus(previousPath, "none");
           this.badges.setStatus(filePath, status);
         },
         onProgress: async ({ processed, total }) => {
+          if (!isActive()) return;
           progress.update({ processed, total });
           // Let the notice repaint and keep the editor responsive during a long run
           await this.yieldScanProgressUi(processed === total);
         },
       });
+      if (!isActive()) {
+        progress.finish("Auto-fix stopped because the plugin or schemas changed.");
+        return;
+      }
       this.batchRunning = false;
-      // Writes during the batch changed the vault; validations after it must see that
-      bumpSourceRevision();
 
       if (this.settings.showFileExplorerBadges) this.badges.render();
-      this.decorator.invalidateAll();
-      this.decorator.clearIcons();
-      this.decorator.decorateNow();
+      this.refreshValidation();
 
       const activeFile = this.app.workspace.getActiveFile();
-      if (activeFile) await this.validateAndUpdate(activeFile);
+      if (activeFile?.extension === "md") await this.validateAndUpdate(activeFile);
 
       progress.finish(
         [
@@ -818,7 +943,7 @@ export default class MetadataValidatorPlugin extends Plugin {
   /** Open the schema editor for a manifest.md. Pass null to create a new schema. */
   private openPropertiesForActiveFile(): void {
     const file = this.app.workspace.getActiveFile();
-    if (!file) return;
+    if (!file || !this.isNote(file)) return;
     const fm = this.app.metadataCache.getFileCache(file)?.frontmatter;
     const schema = this.resolver.resolveForNote(file, fm ?? {});
     if (!schema) {

@@ -14,10 +14,12 @@ interface ValidateNoteDependencies {
   engine: Pick<ValidationEngine, "validate">;
   /** Caps rule-triggered writes per note so conflicting rules cannot ping-pong forever */
   writeBudget?: Pick<WriteBudget, "allow">;
+  isCurrent?: () => boolean;
   selfWrites?: Pick<SelfWrites, "mark">;
 }
 
 interface ValidateNoteOutcome {
+  validatedPath: string;
   schema: ResolvedSchema | null;
   results: ValidationResult[];
   /** True when the note was moved into its schema's enforce_folder */
@@ -41,7 +43,8 @@ export async function validateNote(
   const frontmatter = sanitizeFrontmatter(app.metadataCache.getFileCache(file)?.frontmatter);
   let schema = resolver.resolveForNote(file, frontmatter);
 
-  if (!schema) return { schema: null, results: [], moved: false, written: false };
+  if (!schema)
+    return { validatedPath: file.path, schema: null, results: [], moved: false, written: false };
 
   // enforce_folder: only a string path is actionable now (true alone has no effect)
   const enforcePath = typeof schema.enforce_folder === "string" ? schema.enforce_folder : undefined;
@@ -61,22 +64,34 @@ export async function validateNote(
   // Snapshot before engine mutates frontmatter in place (via applyAutoFix / applyPropertyOrder)
   const preEngineFrontmatter: Record<string, unknown> = { ...frontmatter };
 
+  // TFile is mutable. An external move while we await validation invalidates the schema.
+  const validatedPath = file.path;
+  const isCurrent = () => file.path === validatedPath && (deps.isCurrent?.() ?? true);
   const results = await engine.validate(file, frontmatter, schema);
 
   appendLegacyEnforceFolderWarning(results, schema.enforce_folder, schema.manifestPath);
 
-  const written = await persistEngineChanges({
-    app,
-    file,
-    schema,
-    results,
-    before: preEngineFrontmatter,
-    after: frontmatter,
-    writeBudget: deps.writeBudget,
-    selfWrites: deps.selfWrites,
-  });
+  const written =
+    isCurrent() &&
+    (await persistEngineChanges({
+      app,
+      file,
+      schema,
+      results,
+      before: preEngineFrontmatter,
+      after: frontmatter,
+      writeBudget: deps.writeBudget,
+      isCurrent,
+      selfWrites: deps.selfWrites,
+    }));
 
-  return { schema, results, moved, written };
+  return {
+    validatedPath,
+    schema,
+    moved,
+    written,
+    results: written ? results : results.filter((result) => !result.autoFixed),
+  };
 }
 
 export function appendLegacyEnforceFolderWarning(
@@ -84,7 +99,7 @@ export function appendLegacyEnforceFolderWarning(
   enforceFolder: boolean | string | undefined,
   manifestPath: string
 ): void {
-  if (enforceFolder !== true) return;
+  if (enforceFolder !== true || results.some((result) => result.rule === "enforce_folder")) return;
 
   results.push({
     field: "__location__",

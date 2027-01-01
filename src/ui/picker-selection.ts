@@ -33,7 +33,7 @@ export function renderPickerSelection(
     const option = choices.get(value) ?? { value };
     const button = values.createEl("button", {
       cls: "mv-picker-choice mv-picker-selected-chip",
-      attr: { type: "button", "aria-label": `Remove ${option.label ?? value}` },
+      attr: { type: "button" },
     });
     button.dataset.value = value;
     renderPickerOptionContent(button, option, true);

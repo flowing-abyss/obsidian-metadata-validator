@@ -1,4 +1,4 @@
-import type { App, TFile } from "obsidian";
+import { getAllTags, type App, type TFile } from "obsidian";
 import type { FieldOption, FieldSource } from "../types";
 import { dataviewContext, executeJsSource, JsDisabledError } from "../utils/js-exec";
 import { evaluateQuery } from "./query";
@@ -39,9 +39,10 @@ export async function resolveSourceWithStatus(
   const cached = sourceCache.get(key);
   if (cached && cached.revision === sourceRevision) return cached.result;
 
+  const revision = sourceRevision;
   const result = await resolveSourceUncached(source, app, currentFile, enableJs);
   // A disabled or failed source is not worth remembering: settings or Dataview may recover
-  if (result.status === "resolved") {
+  if (result.status === "resolved" && revision === sourceRevision) {
     if (sourceCache.size >= SOURCE_CACHE_LIMIT) sourceCache.clear();
     sourceCache.set(key, { revision: sourceRevision, result });
   }
@@ -79,12 +80,7 @@ async function resolveSourceUncached(
     const q = source.query;
     const filtered = files.filter((f) => {
       const cache = app.metadataCache.getFileCache(f);
-      const tags = [
-        ...((cache as unknown as { tags?: Array<{ tag: string }> })?.tags?.map(
-          (t: { tag: string }) => t.tag
-        ) ?? []),
-        ...((cache?.frontmatter?.["tags"] as string[] | undefined) ?? []),
-      ];
+      const tags = cache ? (getAllTags(cache) ?? []) : [];
       const fm = (cache?.frontmatter ?? {}) as Record<string, unknown>;
       return evaluateQuery(q, f.path, tags, fm);
     });
@@ -120,12 +116,8 @@ function fileMatchesSource(file: TFile, source: FieldSource, app: App): boolean 
     const cache = app.metadataCache.getFileCache(file);
 
     if (source.tag) {
-      const tags: string[] =
-        (cache as unknown as { tags?: Array<{ tag: string }> })?.tags?.map(
-          (t: { tag: string }) => t.tag
-        ) ?? [];
-      const fmTags = (cache?.frontmatter?.["tags"] as string[] | undefined) ?? [];
-      conditions.push(tags.includes(source.tag) || fmTags.includes(source.tag));
+      const tag = source.tag.startsWith("#") ? source.tag : "#" + source.tag;
+      conditions.push(cache ? getAllTags(cache)?.includes(tag) === true : false);
     }
 
     if (source.property) {
