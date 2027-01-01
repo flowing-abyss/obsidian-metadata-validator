@@ -2,38 +2,25 @@
  * BasesValidator — decorates Bases table cells that fail schema validation
  * with a subtle box-shadow border (mv-bases-error / mv-bases-warning).
  *
- * Reuses ValidationEngine and SchemaResolver. A per-file result cache
- * (filePath → { fmHash, results }) avoids redundant validation calls.
+ * Uses the same validation results as the Properties editor.
  * Tooltip on mouseenter reuses showValidatorTooltip from validator-tooltip.ts.
  */
 import { type App, Component, TFile } from "obsidian";
-import type { SchemaResolver } from "../schema/resolver";
 import type { PluginSettings } from "../settings";
 import type { ValidationResult } from "../types";
-import type { ValidationEngine } from "../validation/engine";
-import { sanitizeFrontmatter } from "../validation/frontmatter";
+import type { DisplayValidation } from "./display-validation";
 import { resolveBasesFilePath } from "./bases-file";
 import type { showValidatorTooltip as showValidatorTooltipType } from "./validator-tooltip";
 import { isHtmlElement, watchWorkspaceDocuments } from "./workspace-documents";
 
-interface CachedResult {
-  fmHash: string;
-  results: ValidationResult[];
-}
-
 export class BasesValidator {
   private component: Component | null = null;
   private documents: ReadonlySet<Document> = new Set();
-  private readonly app: App;
-  private readonly resolver: SchemaResolver;
-  private readonly engine: ValidationEngine;
-  private readonly settings: PluginSettings;
   private debounceTimer: ReturnType<typeof window.setTimeout> | null = null;
-  private readonly resultCache = new Map<string, CachedResult>();
   private pendingFullDecorate = false;
   private readonly pendingFilePaths = new Set<string>();
   private readonly pendingRows = new Set<HTMLElement>();
-  private readonly tooltipDisposers = new Map<Document, () => void>();
+  private readonly tooltipAnchors = new Map<Document, HTMLElement>();
 
   /**
    * Tracks the most recent mouseenter/mouseleave listeners per cell so they
@@ -45,16 +32,10 @@ export class BasesValidator {
   >();
 
   constructor(
-    app: App,
-    resolver: SchemaResolver,
-    engine: ValidationEngine,
-    settings: PluginSettings
-  ) {
-    this.app = app;
-    this.resolver = resolver;
-    this.engine = engine;
-    this.settings = settings;
-  }
+    private readonly app: App,
+    private readonly display: DisplayValidation,
+    private readonly settings: PluginSettings
+  ) {}
 
   attach(): void {
     if (this.component) return;
@@ -65,48 +46,74 @@ export class BasesValidator {
       this.observeDocument(doc, scope);
       this.scheduleFullDecorate();
     });
-    component.registerEvent(
-      this.app.metadataCache.on("changed", (file: TFile) => {
-        this.resultCache.delete(file.path);
-        this.scheduleFile(file.path);
-      })
-    );
   }
 
   private observeDocument(doc: Document, scope: Component): void {
+    // A scroll replaces many CodeMirror lines in one batch. Only a new embedded
+    // table matters here. Mutations *inside* a table still take the row path.
+    const embedded = new WeakMap<Element, Set<Element>>();
+    for (const view of doc.getElementsByClassName("bases-view")) {
+      const editor = view.closest(".cm-content");
+      if (!editor) continue;
+      const views = embedded.get(editor) ?? new Set<Element>();
+      views.add(view);
+      embedded.set(editor, views);
+    }
     const observer = new MutationObserver((mutations) => {
+      // Virtual scrolling can remove the hovered cell without firing mouseleave.
+      const anchor = this.tooltipAnchors.get(doc);
+      if (anchor && !anchor.isConnected) this.removeTooltipListeners(anchor);
+      const editors = new Set<Element>();
+      const affectedRows = new Set<HTMLElement>();
       for (const m of mutations) {
-        // Attribute changes on elements inside a bases-view catch virtual-scroll
-        // row reuse (Bases changes data-href in-place rather than removing nodes).
-        if (m.type === "attributes") {
-          const row = (m.target as HTMLElement).closest?.<HTMLElement>(".bases-view .bases-tr");
-          if (row) this.scheduleRows([row]);
+        if (!isHtmlElement(m.target) || !m.target.isConnected || editors.has(m.target)) continue;
+        const parent = m.target.parentElement;
+        if (parent && editors.has(parent) && m.target.classList.contains("cm-line")) continue;
+        const root = m.target.classList.contains("cm-content")
+          ? m.target
+          : parent?.classList.contains("cm-content") && m.target.classList.contains("cm-line")
+            ? parent
+            : m.target.closest(".bases-view, .cm-content");
+        if (root?.classList.contains("cm-content")) {
+          if (m.type === "childList") editors.add(root);
           continue;
         }
-
-        const affectedRows = new Set<HTMLElement>();
-        const targetRow = (m.target as HTMLElement).closest?.<HTMLElement>(".bases-view .bases-tr");
-        if (targetRow) affectedRows.add(targetRow);
-
-        // A newly mounted Bases view needs one complete pass. Mutations inside an
-        // existing view only invalidate the rows whose contents were replaced.
-        for (const node of Array.from(m.addedNodes)) {
+        if (root) {
+          const row = m.target.closest<HTMLElement>(".bases-tr");
+          if (row) affectedRows.add(row);
+        }
+        if (m.type !== "childList") continue;
+        for (const node of m.addedNodes) {
           if (!isHtmlElement(node)) continue;
-          if (node.classList.contains("bases-view") || node.querySelector(".bases-view")) {
+          if (
+            node.classList.contains("bases-view") ||
+            (node.firstElementChild && node.querySelector(".bases-view"))
+          ) {
             this.scheduleFullDecorate();
             return;
           }
-
-          const closestRow = node.closest<HTMLElement>(".bases-view .bases-tr");
-          if (closestRow) affectedRows.add(closestRow);
-          if (node.matches(".bases-tr") && node.closest(".bases-view")) affectedRows.add(node);
-          node
-            .querySelectorAll<HTMLElement>(".bases-tr")
-            .forEach((row) => row.closest(".bases-view") && affectedRows.add(row));
+          if (!root) continue;
+          if (node.classList.contains("bases-tr")) affectedRows.add(node);
+          if (node.firstElementChild)
+            node.querySelectorAll<HTMLElement>(".bases-tr").forEach((row) => affectedRows.add(row));
         }
-
-        if (affectedRows.size > 0) this.scheduleRows(affectedRows);
       }
+      for (const editor of editors) {
+        const previous = embedded.get(editor);
+        const views = editor.getElementsByClassName("bases-view");
+        if (!views.length) {
+          if (previous) embedded.delete(editor);
+          continue;
+        }
+        embedded.set(editor, new Set(views));
+        for (const view of views) {
+          if (!previous?.has(view)) {
+            this.scheduleFullDecorate();
+            return;
+          }
+        }
+      }
+      if (affectedRows.size) this.scheduleRows(affectedRows);
     });
     observer.observe(doc.body, {
       childList: true,
@@ -131,12 +138,17 @@ export class BasesValidator {
     this.debounceTimer = null;
     this.resetPendingDecorations();
     component?.unload();
-    this.resultCache.clear();
+    this.display.clear();
+  }
+
+  refresh(): void {
+    this.display.clear();
+    if (this.component) this.scheduleFullDecorate();
   }
 
   /** Invalidate cached results for a specific file path. */
   invalidate(filePath: string): void {
-    this.resultCache.delete(filePath);
+    this.display.invalidate(filePath);
   }
 
   /** Remove all indicator classes and tooltip listeners from the DOM. */
@@ -149,8 +161,8 @@ export class BasesValidator {
       this.removeTooltipListeners(el);
       el.classList.remove("mv-bases-error", "mv-bases-warning");
     });
-    this.tooltipDisposers.get(doc)?.();
-    this.tooltipDisposers.delete(doc);
+    const anchor = this.tooltipAnchors.get(doc);
+    if (anchor) this.removeTooltipListeners(anchor);
   }
 
   private scheduleFullDecorate(): void {
@@ -160,7 +172,8 @@ export class BasesValidator {
     this.scheduleFlush();
   }
 
-  private scheduleFile(filePath: string): void {
+  scheduleFile(filePath: string): void {
+    if (!this.component) return;
     if (!this.pendingFullDecorate) this.pendingFilePaths.add(filePath);
     this.scheduleFlush();
   }
@@ -174,8 +187,8 @@ export class BasesValidator {
 
   private scheduleFlush(): void {
     if (!this.component) return;
-    if (this.debounceTimer) window.clearTimeout(this.debounceTimer);
-    this.debounceTimer = window.setTimeout(() => void this.flushScheduledDecorations(), 50);
+    if (this.debounceTimer === null)
+      this.debounceTimer = window.setTimeout(() => void this.flushScheduledDecorations(), 50);
   }
 
   private async flushScheduledDecorations(): Promise<void> {
@@ -183,7 +196,7 @@ export class BasesValidator {
     if (!component) return;
     this.debounceTimer = null;
     const fullDecorate = this.pendingFullDecorate;
-    const filePaths = Array.from(this.pendingFilePaths);
+    const filePaths = new Set(this.pendingFilePaths);
     const rows = new Set(this.pendingRows);
     this.resetPendingDecorations();
 
@@ -193,11 +206,11 @@ export class BasesValidator {
     }
 
     if (!this.settings.showBasesErrors) return;
-    if (filePaths.length > 0) {
+    if (filePaths.size > 0) {
       for (const doc of this.documents) {
         for (const row of doc.querySelectorAll<HTMLElement>(".bases-view .bases-tr")) {
           const filePath = this.resolveFilePath(row);
-          if (filePath && filePaths.includes(filePath)) rows.add(row);
+          if (filePath && filePaths.has(filePath)) rows.add(row);
         }
       }
     }
@@ -257,27 +270,14 @@ export class BasesValidator {
         continue;
       }
 
-      const cache = this.app.metadataCache.getFileCache(file);
-      const frontmatter = sanitizeFrontmatter(cache?.frontmatter);
-
-      const schema = this.resolver.resolveForNote(file, frontmatter);
-      if (!schema) {
+      const entry = this.display.get(file);
+      if (!entry.schema) {
         this.clearRow(row);
         continue;
       }
 
-      const fmHash = JSON.stringify(frontmatter);
-      const cached = this.resultCache.get(filePath);
-      let results: ValidationResult[];
-      if (cached && cached.fmHash === fmHash) {
-        results = cached.results;
-      } else {
-        results = await this.engine.validate(file, frontmatter, schema, { skipRules: true });
-        if (!this.isActive(component, row.ownerDocument)) continue;
-        const current = sanitizeFrontmatter(this.app.metadataCache.getFileCache(file)?.frontmatter);
-        if (JSON.stringify(current) !== fmHash) continue;
-        this.resultCache.set(filePath, { fmHash, results });
-      }
+      const results = await entry.results;
+      if (!this.isActive(component, row.ownerDocument) || !this.display.isCurrent(entry)) continue;
 
       // The row can be recycled while async validation is running. A mutation
       // event will schedule its new contents; do not decorate stale data now.
@@ -335,7 +335,7 @@ export class BasesValidator {
       const cleanup = () => {
         hover++;
         dispose?.();
-        if (this.tooltipDisposers.get(doc) === dispose) this.tooltipDisposers.delete(doc);
+        if (this.tooltipAnchors.get(doc) === cell) this.tooltipAnchors.delete(doc);
         dispose = null;
       };
       const enter: EventListener = () => {
@@ -345,7 +345,7 @@ export class BasesValidator {
             if (hover !== currentHover || !cell.isConnected || !this.isActive(component, doc))
               return;
             dispose = mod.showValidatorTooltip(cell, results, this.app);
-            this.tooltipDisposers.set(doc, dispose);
+            this.tooltipAnchors.set(doc, cell);
           }
         );
       };

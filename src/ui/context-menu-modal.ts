@@ -5,6 +5,7 @@ import { ruleLabel } from "../rules/runner";
 import { ValidationEngine } from "../validation/engine";
 import { PickerModal } from "./picker-modal";
 import { DescriptionHelp } from "./description-help";
+import { labelBy } from "./control-label";
 import { descriptionText } from "../utils/descriptions";
 import { loadFieldOptions } from "../schema/field-options";
 import { createDateInput } from "./date-input";
@@ -310,13 +311,11 @@ export class ContextMenuModal extends Modal {
     }
 
     this.renderEditor(valueEl, fieldKey, fieldDef, frontmatter);
-    if (fieldDef.description) {
-      valueEl.querySelectorAll("input, textarea").forEach((input) => {
-        input.setAttribute("aria-label", labelText);
-        const describedBy = label.getAttribute("aria-describedby");
-        if (describedBy) input.setAttribute("aria-describedby", describedBy);
-      });
-    }
+    valueEl.querySelectorAll("input, textarea").forEach((input) => {
+      labelBy(input, label);
+      const describedBy = label.getAttribute("aria-describedby");
+      if (describedBy) input.setAttribute("aria-describedby", describedBy);
+    });
 
     // Wire up URL icon → switch to edit input after editor is rendered
     if (fieldDef.type === "url" && fieldDef.fixed === undefined) {

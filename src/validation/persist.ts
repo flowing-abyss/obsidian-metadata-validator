@@ -15,6 +15,8 @@ export interface PersistEngineChangesInput {
   after: Record<string, unknown>;
   /** Caps rule-triggered writes per note so conflicting rules cannot ping-pong forever */
   writeBudget?: Pick<WriteBudget, "allow">;
+  /** Recheck the file and plugin lifecycle inside the atomic edit. */
+  isCurrent?: () => boolean;
   /** Marks the write so the resulting "changed" event is not treated as a user edit */
   selfWrites?: Pick<SelfWrites, "mark">;
 }
@@ -62,12 +64,36 @@ export async function persistEngineChanges(input: PersistEngineChangesInput): Pr
     return false;
   }
 
-  input.selfWrites?.mark(file.path);
-  await app.fileManager.processFrontMatter(file, (latestFm) => {
-    const latest = latestFm as Record<string, unknown>;
-    for (const [k, v] of Object.entries(changes)) latest[k] = v;
-    if (applyOrdering) applyOrder(latest, effectiveOrder);
-  });
+  // Rules can read any property, including one that was previously absent.
+  // Simple field fixes can still merge unrelated edits from other plugins.
+  const conflict = new Error("Properties changed during validation");
+  try {
+    await app.fileManager.processFrontMatter(file, (latestFm) => {
+      const latest = latestFm as Record<string, unknown>;
+      if (
+        input.isCurrent?.() === false ||
+        (rulesChanged
+          ? !sameValue(latest, before)
+          : Object.keys(changes).some((key) => !sameValue(latest[key], before[key])))
+      ) {
+        throw conflict;
+      }
+      Object.assign(latest, changes);
+      if (applyOrdering) applyOrder(latest, effectiveOrder);
+      input.selfWrites?.mark(file, JSON.stringify(after));
+    });
+  } catch (error) {
+    if (error !== conflict) throw error;
+    results.splice(0, results.length, {
+      field: "__note__",
+      severity: "warning",
+      message: "The note changed during validation. No fixes were saved.",
+      rule: "write-conflict",
+      manifestPath: schema.manifestPath,
+      autoFixed: false,
+    });
+    return false;
+  }
   return true;
 }
 

@@ -76,6 +76,11 @@ describe("SchemaEditorModal inherited fields", () => {
     internal.renderOptionsFields(el, "status", internal.data.fields!.status!, (patch) =>
       Object.assign(internal.data.fields!.status!, patch)
     );
+    const description = el.querySelector(".mv-option-description")!;
+    expect(description.hasAttribute("aria-label")).toBe(false);
+    expect(el.querySelector(`#${description.getAttribute("aria-labelledby")}`)?.textContent).toBe(
+      "Option description"
+    );
     const label = el.querySelector<HTMLInputElement>(".mv-option-label")!;
     label.value = "Finished";
     label.dispatchEvent(new Event("change"));

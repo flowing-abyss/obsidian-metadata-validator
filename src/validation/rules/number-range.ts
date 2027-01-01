@@ -1,4 +1,26 @@
 import type { ValidationResult } from "../../types";
+import { valueText } from "../../rules/link-text";
+
+export function checkNumber(
+  field: string,
+  value: unknown,
+  min: number | undefined,
+  max: number | undefined,
+  manifestPath: string
+): ValidationResult | null {
+  if (value == null || (typeof value === "string" && !value.trim())) return null;
+  if ((typeof value !== "number" && typeof value !== "string") || !Number.isFinite(Number(value))) {
+    return {
+      field,
+      severity: "error",
+      message: `"${field}" must be a number (got "${valueText(value)}").`,
+      rule: "number-type",
+      manifestPath,
+      autoFixed: false,
+    };
+  }
+  return checkNumberRange(field, value, min, max, manifestPath);
+}
 
 export function checkNumberRange(
   field: string,

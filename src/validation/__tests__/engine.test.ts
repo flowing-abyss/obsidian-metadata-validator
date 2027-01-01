@@ -101,6 +101,22 @@ const JS_SCHEMA: ResolvedSchema = {
 };
 
 describe("ValidationEngine", () => {
+  it("does not enumerate the vault for empty links or options", async () => {
+    const app = makeApp();
+    const list = vi.spyOn(app.vault, "getMarkdownFiles");
+    const engine = new ValidationEngine(app, { enableJsExecution: false });
+    const schema: ResolvedSchema = {
+      ...LINK_SCHEMA,
+      fields: {
+        author: { type: "link", source: { folder: "No authors/" } },
+        editors: { type: "multilink", source: { folder: "No editors/" } },
+        topics: { type: "select", options: { source: { folder: "No topics/" } } },
+      },
+    };
+    await engine.validate({ path: "A.md" } as TFile, { editors: [], topics: null }, schema);
+    expect(list).not.toHaveBeenCalled();
+  });
+
   it("auto-inserts null for required field that is absent (no error shown)", async () => {
     const app = makeApp();
     const engine = new ValidationEngine(app, { enableJsExecution: false });
@@ -519,6 +535,26 @@ describe("ValidationEngine", () => {
     const range = results.find((r) => r.rule === "number-range");
     expect(range).toBeDefined();
     expect(range?.field).toBe("rating");
+  });
+
+  it("reports invalid numeric values separately from range errors even without bounds", async () => {
+    const engine = new ValidationEngine(makeApp(), { enableJsExecution: false });
+    const file = { path: "A.md" } as TFile;
+    const schema: ResolvedSchema = {
+      ...SCHEMA,
+      fields: { focus: { type: "number", min: 0, max: 10 }, learn: { type: "number" } },
+    };
+    for (const value of ["not-a-number", true, [5], "Infinity"]) {
+      const results = await engine.validate(file, { focus: value, learn: value }, schema);
+      expect(results.map((r) => [r.field, r.rule, r.severity])).toEqual([
+        ["focus", "number-type", "error"],
+        ["learn", "number-type", "error"],
+      ]);
+      expect(results[0]?.message).toContain(String(value));
+    }
+    for (const focus of [null, "", 0, 9.5, "10"]) {
+      expect(await engine.validate(file, { focus }, schema)).toEqual([]);
+    }
   });
 
   it("skips JS validator when enableJsExecution is false", async () => {

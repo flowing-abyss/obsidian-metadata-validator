@@ -80,7 +80,13 @@ describe("validateNote", () => {
 
     const outcome = await validateNote({ app, resolver, engine }, file);
 
-    expect(outcome).toEqual({ schema: null, results: [], moved: false, written: false });
+    expect(outcome).toEqual({
+      validatedPath: file.path,
+      schema: null,
+      results: [],
+      moved: false,
+      written: false,
+    });
     expect(engine.validate).not.toHaveBeenCalled();
     expect(processFrontMatter).not.toHaveBeenCalled();
   });
@@ -232,9 +238,10 @@ describe("validateNote", () => {
       ]),
     };
 
-    await validateNote({ app, resolver, engine }, file);
+    const outcome = await validateNote({ app, resolver, engine }, file);
 
     expect(processFrontMatter).not.toHaveBeenCalled();
+    expect(outcome.results.some((result) => result.autoFixed)).toBe(false);
   });
 
   it("appends a warning for legacy enforce_folder: true", async () => {

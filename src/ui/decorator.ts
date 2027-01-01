@@ -1,9 +1,7 @@
 import { setIcon, type App, type TFile } from "obsidian";
-import type { SchemaResolver } from "../schema/resolver";
 import type { PluginSettings } from "../settings";
 import type { FieldType, ResolvedSchema, ValidationResult } from "../types";
-import type { ValidationEngine } from "../validation/engine";
-import { sanitizeFrontmatter } from "../validation/frontmatter";
+import type { DisplayResult, DisplayValidation } from "./display-validation";
 import type { PickerModal as PickerModalType } from "./picker-modal";
 import type { QuickEditModal as QuickEditModalType } from "./quick-edit-modal";
 import type { showValidatorTooltip as showValidatorTooltipType } from "./validator-tooltip";
@@ -32,62 +30,59 @@ const FIELD_TYPE_ICON: Record<FieldType, string> = {
 /** Field types that open PickerModal (have options/sources) */
 const PICKER_TYPES = new Set<FieldType>(["select", "multiselect", "link", "multilink"]);
 
-interface CachedResult {
-  fmHash: string;
-  results: ValidationResult[];
-}
-
 type NormalizedKeyMap = Map<string, string | null>;
 
 export class PropertyDecorator {
   private readonly descriptions = new DescriptionHelp();
   private observer: MutationObserver | null = null;
   private observedDocument: Document | null = null;
-  private readonly app: App;
-  private readonly resolver: SchemaResolver;
-  private readonly engine: ValidationEngine;
-  private readonly settings: PluginSettings;
   private debounceTimer: ReturnType<typeof window.setTimeout> | null = null;
-  /** Keyed by file path — avoids re-running validation when frontmatter hasn't changed */
-  private readonly resultCache = new Map<string, CachedResult>();
+  private current: DisplayResult | null = null;
+  private tooltipAnchor: HTMLElement | null = null;
   private lastDecoratedFilePath: string | null = null;
   private tooltipCleanup: (() => void) | null = null;
   private generation = 0;
   private decorationRevision = 0;
 
   constructor(
-    app: App,
-    resolver: SchemaResolver,
-    engine: ValidationEngine,
-    settings: PluginSettings
-  ) {
-    this.app = app;
-    this.resolver = resolver;
-    this.engine = engine;
-    this.settings = settings;
-  }
+    private readonly app: App,
+    private readonly display: DisplayValidation,
+    private readonly settings: PluginSettings,
+    private readonly onPreview?: (
+      file: TFile,
+      schema: ResolvedSchema | null,
+      results: ValidationResult[]
+    ) => void
+  ) {}
 
   attach(): void {
     if (this.observer) return;
     this.generation++;
     this.descriptions.load();
-    // MutationObserver catches incremental property row additions (e.g. while
-    // Obsidian is still building the properties panel). Short debounce to avoid
-    // thrashing — the first paint is handled by decorateNow() called from main.ts.
-    //
-    // We filter mutation records before scheduling the debounce: only react when
-    // a .metadata-property element was added to the DOM. This prevents unrelated
-    // mutations (sidebar, graph view, menus) from triggering unnecessary decoration
-    // passes on large vaults.
     this.observer = new MutationObserver((mutations) => {
+      this.pruneTooltip();
+      if (!this.settings.showInlineErrors) return;
       for (const m of mutations) {
-        for (const node of Array.from(m.addedNodes)) {
+        // CodeMirror virtualizes its lines. Properties are siblings of its content.
+        if (
+          !isHtmlElement(m.target) ||
+          !m.target.isConnected ||
+          m.target.classList.contains("cm-line") ||
+          m.target.classList.contains("cm-content") ||
+          m.target.closest(".cm-content, .bases-view")
+        )
+          continue;
+        if (m.type === "attributes" && m.target.matches(".metadata-property")) {
+          this.schedule();
+          return;
+        }
+        for (const node of m.addedNodes) {
           if (
             isHtmlElement(node) &&
-            (node.classList.contains("metadata-property") ||
-              node.querySelector(".metadata-property"))
+            (node.matches(".metadata-property, .metadata-property-key") ||
+              (node.firstElementChild && node.querySelector(".metadata-property")))
           ) {
-            this.onMutation();
+            this.schedule();
             return;
           }
         }
@@ -100,12 +95,17 @@ export class PropertyDecorator {
   private observeDocument(doc: Document): void {
     if (!this.observer || this.observedDocument === doc) return;
     this.observer.disconnect();
-    this.observer.observe(doc.body, { childList: true, subtree: true });
+    this.observer.observe(doc.body, {
+      childList: true,
+      subtree: true,
+      attributeFilter: ["data-property-key"],
+    });
     this.observedDocument = doc;
   }
 
   detach(): void {
     this.generation++;
+    this.current = null;
     this.descriptions.unload();
     this.observer?.disconnect();
     this.observer = null;
@@ -115,13 +115,24 @@ export class PropertyDecorator {
     this.clearIcons();
   }
 
-  /** Invalidate cache for a specific file path when its metadata changes. */
-  invalidate(filePath: string): void {
-    this.resultCache.delete(filePath);
+  matches(file: TFile, hash: string): boolean {
+    return (
+      this.current?.file === file &&
+      this.current.path === file.path &&
+      this.current.fmHash === hash &&
+      this.display.isCurrent(this.current)
+    );
   }
 
-  invalidateAll(): void {
-    this.resultCache.clear();
+  /** Reuse a completed save check for the same snapshot, including any rule warnings. */
+  showResults(
+    file: TFile,
+    fmHash: string,
+    schema: ResolvedSchema | null,
+    results: ValidationResult[]
+  ): void {
+    this.current = this.display.store(file, fmHash, schema, Promise.resolve(results));
+    this.decorateNow();
   }
 
   /**
@@ -131,6 +142,7 @@ export class PropertyDecorator {
   clearIcons(): void {
     this.tooltipCleanup?.();
     this.tooltipCleanup = null;
+    this.tooltipAnchor = null;
     this.descriptions.clear();
     const documents = new Set([this.app.workspace.containerEl.ownerDocument, activeDocument]);
     this.app.workspace.iterateAllLeaves((leaf) =>
@@ -149,57 +161,73 @@ export class PropertyDecorator {
    * events so icons appear without any debounce delay.
    */
   decorateNow(): void {
-    void this.decorateAll();
+    if (this.debounceTimer !== null) window.clearTimeout(this.debounceTimer);
+    this.debounceTimer = null;
+    void this.decorateAll().catch((error: unknown) => {
+      console.error("[MetadataValidator] Could not update properties", error);
+    });
   }
 
-  private onMutation(): void {
-    if (this.debounceTimer) window.clearTimeout(this.debounceTimer);
-    // 50ms is enough to batch rapid DOM mutations without visible lag
-    this.debounceTimer = window.setTimeout(() => void this.decorateAll(), 50);
+  schedule(): void {
+    if (
+      this.lastDecoratedFilePath &&
+      this.lastDecoratedFilePath !== this.app.workspace.getActiveFile()?.path
+    ) {
+      this.lastDecoratedFilePath = null;
+      this.clearIcons();
+    }
+    if (this.debounceTimer === null) {
+      this.debounceTimer = window.setTimeout(() => this.decorateNow(), 16);
+    }
+  }
+
+  private pruneTooltip(): void {
+    if (this.tooltipAnchor && !this.tooltipAnchor.isConnected) {
+      this.tooltipCleanup?.();
+      this.tooltipCleanup = null;
+      this.tooltipAnchor = null;
+    }
   }
 
   async decorateAll(): Promise<void> {
+    this.pruneTooltip();
     const generation = this.generation;
     const revision = ++this.decorationRevision;
     const doc = activeDocument;
     this.observeDocument(doc);
-    if (!this.settings.showInlineErrors) {
-      this.lastDecoratedFilePath = null;
-      this.clearIcons();
-      return;
-    }
-
     const file = this.app.workspace.getActiveFile();
-    if (!file) {
+    if (!file || file.extension !== "md") {
+      this.current = null;
       this.lastDecoratedFilePath = null;
       this.clearIcons();
       return;
     }
 
-    if (this.lastDecoratedFilePath !== file.path) {
-      this.lastDecoratedFilePath = file.path;
-      this.clearIcons();
+    const entry = this.display.get(file);
+    const { schema } = entry;
+    if (this.lastDecoratedFilePath !== file.path || !schema || !this.settings.showInlineErrors) {
+      if (this.lastDecoratedFilePath !== null) this.clearIcons();
+      this.lastDecoratedFilePath = null;
     }
+    const results = await entry.results;
+    if (
+      generation !== this.generation ||
+      revision !== this.decorationRevision ||
+      this.app.workspace.getActiveFile() !== file ||
+      !this.display.isCurrent(entry)
+    )
+      return;
 
-    // Shallow-copy the frontmatter so engine.validate / applyAutoFix mutations
-    // never corrupt the live Obsidian metadata cache object. Without this copy,
-    // subsequent reads of getFileCache(file)?.frontmatter would return mutated
-    // (wrong) values, causing pickers and list modals to open with stale data.
-    const frontmatter = sanitizeFrontmatter(this.app.metadataCache.getFileCache(file)?.frontmatter);
-
-    const schema = this.resolver.resolveForNote(file, frontmatter);
-    if (!schema) return;
-
-    const fmHash = JSON.stringify(frontmatter);
-    const cached = this.resultCache.get(file.path);
-    let results: ValidationResult[];
-    if (cached && cached.fmHash === fmHash) {
-      results = cached.results;
-    } else {
-      results = await this.engine.validate(file, frontmatter, schema, { skipRules: true });
-      if (generation !== this.generation || revision !== this.decorationRevision) return;
-      this.resultCache.set(file.path, { fmHash, results });
+    if (this.current !== entry) {
+      this.current = entry;
+      this.onPreview?.(
+        file,
+        schema,
+        results.filter((r) => !r.autoFixed)
+      );
     }
+    if (!schema || !this.settings.showInlineErrors) return;
+    this.lastDecoratedFilePath = file.path;
 
     const resultMap = new Map<string, ValidationResult[]>();
     for (const r of results) {
@@ -210,23 +238,28 @@ export class PropertyDecorator {
 
     const normalizedSchemaKeys = this.buildNormalizedSchemaKeyMap(schema);
 
-    const rows = Array.from(doc.querySelectorAll<HTMLElement>(".metadata-property"));
+    // A window can contain several open notes. Never attach a picker for one file to another.
+    const otherPanes: HTMLElement[] = [];
+    this.app.workspace.iterateAllLeaves(({ view }) => {
+      if ("file" in view && view.file && view.file !== file) otherPanes.push(view.containerEl);
+    });
+    const rows = doc.querySelectorAll<HTMLElement>(".metadata-property");
     this.descriptions.prune();
-    for (const row of rows) {
+    for (const row of Array.from(rows)) {
+      if (otherPanes.some((pane) => pane.contains(row))) continue;
       const rowKey = row.getAttribute("data-property-key");
-      if (!rowKey) continue;
-      const schemaKey = this.resolveSchemaFieldKey(rowKey, schema, normalizedSchemaKeys);
+      const schemaKey = rowKey && this.resolveSchemaFieldKey(rowKey, schema, normalizedSchemaKeys);
 
       if (!schemaKey) {
         const name = row.querySelector<HTMLElement>(".metadata-property-key");
         if (name) this.descriptions.unbind(name);
-        this.injectValidatorIcon(row, rowKey, resultMap.get(rowKey) ?? []);
+        this.injectValidatorIcon(row, resultMap.get(rowKey ?? "") ?? []);
         row.querySelector(`[${PICKER_ATTR}]`)?.remove();
         row.classList.remove(HAS_PICKER_CLASS);
         continue;
       }
 
-      this.injectPickerIcon(row, schemaKey, schema, file, frontmatter);
+      this.injectPickerIcon(row, schemaKey, schema, file);
       const name = row.querySelector<HTMLElement>(".metadata-property-key");
       if (name)
         this.descriptions.bind(
@@ -234,7 +267,7 @@ export class PropertyDecorator {
           schema.fields[schemaKey]?.description,
           schema.fields[schemaKey]?.label ?? schemaKey
         );
-      this.injectValidatorIcon(row, schemaKey, resultMap.get(schemaKey) ?? []);
+      this.injectValidatorIcon(row, resultMap.get(schemaKey) ?? []);
     }
   }
 
@@ -277,8 +310,7 @@ export class PropertyDecorator {
     row: HTMLElement,
     fieldKey: string,
     schema: ResolvedSchema,
-    file: TFile,
-    _frontmatter: Record<string, unknown>
+    file: TFile
   ): void {
     const fieldDef = schema.fields[fieldKey];
     if (!fieldDef) return;
@@ -298,10 +330,11 @@ export class PropertyDecorator {
     const btn = row.createEl("button");
     btn.setAttribute(PICKER_ATTR, "true");
     btn.setAttribute(PICKER_CONTEXT_ATTR, pickerContext);
-    btn.setAttribute("aria-label", fieldDef.type);
     btn.className = isPicker ? "mv-picker-btn clickable-icon" : "mv-type-icon clickable-icon";
     row.classList.add(HAS_PICKER_CLASS);
     setIcon(btn, iconName);
+    const action = fieldDef.type === "boolean" ? "Toggle" : "Edit";
+    btn.createSpan({ cls: "mv-description-sr", text: `${action} ${fieldDef.label ?? fieldKey}` });
 
     if (isPicker) {
       btn.addEventListener("click", (e) => {
@@ -361,17 +394,25 @@ export class PropertyDecorator {
     nameEl.after(btn);
   }
 
-  private injectValidatorIcon(
-    row: HTMLElement,
-    _fieldKey: string,
-    results: ValidationResult[]
-  ): void {
-    row.querySelector(`[${VALIDATOR_ATTR}]`)?.remove();
+  private readonly iconSignatures = new WeakMap<HTMLElement, string>();
 
+  private injectValidatorIcon(row: HTMLElement, results: ValidationResult[]): void {
+    const existing = row.querySelector<HTMLElement>(`[${VALIDATOR_ATTR}]`);
     const errors = results.filter((r) => !r.autoFixed);
+    const signature = JSON.stringify(errors);
+    if (existing) {
+      if (this.iconSignatures.get(existing) === signature) return;
+      if (this.tooltipAnchor === existing) {
+        this.tooltipCleanup?.();
+        this.tooltipCleanup = null;
+        this.tooltipAnchor = null;
+      }
+      existing.remove();
+    }
     if (errors.length === 0) return;
 
     const icon = row.createSpan();
+    this.iconSignatures.set(icon, signature);
     icon.setAttribute(VALIDATOR_ATTR, "true");
     icon.className = "mv-validator-icon clickable-icon";
     setIcon(icon, "triangle-alert");
@@ -383,6 +424,7 @@ export class PropertyDecorator {
         (mod: { showValidatorTooltip: typeof showValidatorTooltipType }) => {
           if (generation !== this.generation || !icon.isConnected) return;
           this.tooltipCleanup?.();
+          this.tooltipAnchor = icon;
           this.tooltipCleanup = mod.showValidatorTooltip(icon, errors, this.app);
         }
       );

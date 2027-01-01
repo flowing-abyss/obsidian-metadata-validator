@@ -126,7 +126,7 @@ export interface ManifestData {
   exclude?: string[];
   /** State-based rules applied after field auto-fixes */
   rules?: ManifestRule[];
-  /** Set when the YAML could not be parsed by Obsidian; rules are dropped in that case */
+  /** Parsing or option errors. Only a YAML parse failure drops rules. */
   parseError?: string;
   formatting?: {
     property_order?: string[];

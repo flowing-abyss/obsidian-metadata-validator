@@ -1,3 +1,4 @@
+import { DisplayValidation } from "../display-validation";
 import { type App, Modal, type TFile } from "obsidian";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PluginSettings } from "../../settings";
@@ -73,7 +74,11 @@ function makeDecoratorContext(results: ValidationResult[] = []) {
     showInlineErrors: true,
   } as PluginSettings;
 
-  const decorator = new PropertyDecorator(app, resolver, engine, settings);
+  const decorator = new PropertyDecorator(
+    app,
+    new DisplayValidation(app, resolver, engine),
+    settings
+  );
 
   return {
     decorator,
@@ -132,6 +137,8 @@ describe("PropertyDecorator", () => {
     const firstButton = document.querySelector<HTMLElement>("[data-mv-picker='true']");
     expect(firstButton).not.toBeNull();
     expect(firstButton?.getAttribute("data-mv-picker-context")).toContain("Notes/first.md");
+    expect(firstButton?.hasAttribute("aria-label")).toBe(false);
+    expect(firstButton?.textContent).toContain("Edit tags");
 
     setActiveFile("Notes/second.md");
     await decorator.decorateAll();
@@ -187,6 +194,9 @@ describe("PropertyDecorator", () => {
     await vi.waitFor(() => {
       expect(document.getElementById("mv-validator-tooltip")).not.toBeNull();
     });
+    document.querySelector(".metadata-property")?.remove();
+    await decorator.decorateAll();
+    expect(document.getElementById("mv-validator-tooltip")).toBeNull();
     decorator.detach();
   });
 
@@ -227,6 +237,45 @@ describe("PropertyDecorator", () => {
     expect(
       document.querySelector("[data-mv-picker]")?.getAttribute("data-mv-picker-context")
     ).toContain("Notes/second.md");
+    decorator.detach();
+  });
+
+  it("shares pending display validation between overlapping redraws", async () => {
+    const { decorator, engine } = makeDecoratorContext();
+    renderPropertyRow();
+    await Promise.all([decorator.decorateAll(), decorator.decorateAll()]);
+    expect(engine.validate).toHaveBeenCalledOnce();
+    expect(document.querySelector("[data-mv-picker]")).not.toBeNull();
+    decorator.detach();
+  });
+
+  it("updates a reused row when only its key attribute changes", async () => {
+    const { decorator } = makeDecoratorContext();
+    renderPropertyRow();
+    decorator.attach();
+    try {
+      await decorator.decorateAll();
+      const row = document.querySelector(".metadata-property")!;
+      row.setAttribute("data-property-key", "unknown");
+      await vi.waitFor(() => expect(row.querySelector("[data-mv-picker]")).toBeNull());
+      row.setAttribute("data-property-key", "tags");
+      await vi.waitFor(() => expect(row.querySelector("[data-mv-picker]")).not.toBeNull());
+    } finally {
+      decorator.detach();
+    }
+  });
+
+  it("does not bind the active file's controls to another pane", async () => {
+    const { decorator, app } = makeDecoratorContext();
+    renderPropertyRow();
+    const other = document.body.createDiv();
+    other.append(document.querySelector(".metadata-property")!.cloneNode(true));
+    vi.mocked(app.workspace.iterateAllLeaves).mockImplementation((visit) => {
+      visit({ view: { containerEl: other, file: makeFile("Other.md") } });
+    });
+    await decorator.decorateAll();
+    expect(document.querySelector("[data-mv-picker]")).not.toBeNull();
+    expect(other.querySelector("[data-mv-picker]")).toBeNull();
     decorator.detach();
   });
 

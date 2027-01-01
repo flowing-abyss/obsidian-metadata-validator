@@ -68,6 +68,21 @@ function makeSchema(overrides: Partial<ResolvedSchema> = {}): ResolvedSchema {
 }
 
 describe("applyVaultAutoFixes", () => {
+  it("skips unindexed files without applying path rules", async () => {
+    const note = makeFile("books/A.md");
+    const rename = vi.fn();
+    const app = makeApp([note], new Map(), rename);
+    vi.spyOn(app.metadataCache, "getFileCache").mockReturnValue(null);
+    const summary = await applyVaultAutoFixes({
+      app,
+      schemasRoot: "schemas",
+      resolver: { resolveForNote: () => makeSchema({ enforce_folder: "done/" }) },
+      engine: { validate: vi.fn(async () => []) },
+    });
+    expect(rename).not.toHaveBeenCalled();
+    expect(summary).toMatchObject({ warnings: 1, changed: 0 });
+  });
+
   it("writes auto-fixed frontmatter for matching notes and skips schema files", async () => {
     const note = makeFile("books/clean-code.md");
     const other = makeFile("notes/random.md");
@@ -465,4 +480,70 @@ describe("applyVaultAutoFixes", () => {
     expect(summary.moved).toBe(1);
     expect(renameFile).toHaveBeenCalled();
   });
+  it("reports a conflict instead of counting an unwritten fix", async () => {
+    const note = makeFile("books/note.md");
+    const cached = new Map([[note.path, { status: "old" }]]);
+    const latest = new Map([[note.path, { status: "user edit" }]]);
+    const onFileProcessed = vi.fn();
+    const summary = await applyVaultAutoFixes({
+      app: makeApp([note], cached, undefined, latest),
+      schemasRoot: "schemas",
+      onFileProcessed,
+      resolver: { resolveForNote: () => makeSchema() },
+      engine: {
+        validate: async (_file, fm) => {
+          fm.status = "derived";
+          return [
+            {
+              field: "status",
+              rule: "rules",
+              message: "fix",
+              severity: "info",
+              manifestPath: "books/manifest.md",
+              autoFixed: true,
+            },
+          ];
+        },
+      },
+    });
+    expect(latest.get(note.path)?.status).toBe("user edit");
+    expect(summary).toMatchObject({ autoFixed: 0, changed: 0, warnings: 1 });
+    expect(onFileProcessed).toHaveBeenCalledWith(
+      expect.objectContaining({ status: "warning", autoFixed: 0 })
+    );
+  });
+  it.each(["edit", "disk edit", "unload"])(
+    "stops a stale derived write after %s",
+    async (event) => {
+      const note = makeFile("books/A.md");
+      const notes = [note, makeFile("books/B.md")];
+      const cached = new Map([[note.path, { status: "done" }]]);
+      const latest = new Map([[note.path, { status: "open" }]]);
+      let active = true;
+      const validate = vi.fn(async (_file: TFile, fm: Record<string, unknown>) => {
+        if (event === "unload") active = false;
+        else if (event === "edit") cached.set(note.path, { status: "open" });
+        fm.end = "today";
+        return [
+          {
+            field: "end",
+            rule: "rules",
+            message: "date",
+            severity: "info",
+            manifestPath: "books/manifest.md",
+            autoFixed: true,
+          },
+        ] satisfies ValidationResult[];
+      });
+      await applyVaultAutoFixes({
+        app: makeApp(notes, cached, undefined, latest),
+        schemasRoot: "schemas",
+        isActive: () => active,
+        resolver: { resolveForNote: () => makeSchema() },
+        engine: { validate },
+      });
+      expect(latest.get(note.path)).toEqual({ status: "open" });
+      if (event === "unload") expect(validate).toHaveBeenCalledOnce();
+    }
+  );
 });

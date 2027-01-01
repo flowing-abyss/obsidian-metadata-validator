@@ -4,6 +4,14 @@ import type { ValidationResult } from "../types";
 
 export const SIDEBAR_PANEL_TYPE = "mv-sidebar-panel";
 
+function countLabel(count: number, noun: string): string {
+  return `${count} ${noun}${count === 1 ? "" : "s"}`;
+}
+
+function issueCounts(errors: number, warnings: number): string {
+  return `${countLabel(errors, "error")} · ${countLabel(warnings, "warning")}`;
+}
+
 interface VaultStats {
   total: number;
   errors: number;
@@ -41,7 +49,9 @@ interface VaultIssueGroup {
 export class SidebarPanel extends ItemView {
   private results: ValidationResult[] = [];
   private fileName = "";
-  private onOpenCallback: (() => void) | null = null;
+  private hasSchema = false;
+  private currentNote: HTMLElement | null = null;
+  private readonly onOpenCallback: ((panel: SidebarPanel) => void) | null;
   private readonly onScanVault:
     ((onProgress?: (progress: VaultScanProgress) => void) => Promise<void>) | null;
   private readonly onApplyAutoFixes: (() => Promise<void>) | null;
@@ -52,9 +62,10 @@ export class SidebarPanel extends ItemView {
 
   constructor(
     leaf: WorkspaceLeaf,
-    onOpenCallback?: () => void,
+    onOpenCallback?: (panel: SidebarPanel) => void,
     onScanVault?: (onProgress?: (progress: VaultScanProgress) => void) => Promise<void>,
-    onApplyAutoFixes?: () => Promise<void>
+    onApplyAutoFixes?: () => Promise<void>,
+    private ready = true
   ) {
     super(leaf);
     this.onOpenCallback = onOpenCallback ?? null;
@@ -74,14 +85,29 @@ export class SidebarPanel extends ItemView {
 
   async onOpen(): Promise<void> {
     this.render();
-    // Trigger validation of the currently active file so the panel isn't empty on open
-    this.onOpenCallback?.();
+    this.onOpenCallback?.(this);
   }
 
-  update(fileName: string, results: ValidationResult[]): void {
+  markReady(): void {
+    if (this.ready) return;
+    this.ready = true;
+    if (this.currentNote) this.render();
+  }
+
+  update(fileName: string, results: ValidationResult[], hasSchema: boolean): void {
+    if (
+      this.fileName === fileName &&
+      this.hasSchema === hasSchema &&
+      JSON.stringify(this.results) === JSON.stringify(results)
+    )
+      return;
     this.fileName = fileName;
+    this.hasSchema = hasSchema;
     this.results = results;
-    this.render();
+    // A vault report may contain thousands of issues. Leave it and the focused controls intact.
+    if (!this.currentNote) return this.render();
+    this.currentNote.empty();
+    this.renderCurrentNoteSection(this.currentNote);
   }
 
   showVaultScan(report: VaultScanReport): void {
@@ -112,7 +138,8 @@ export class SidebarPanel extends ItemView {
       text: this.isScanningVault ? "Scanning..." : "Scan vault",
       cls: `mv-sidebar-action-btn mv-scan-btn${this.isScanningVault ? " is-scanning" : ""}`,
     });
-    scanBtn.disabled = this.isScanningVault || this.isApplyingAutoFixes || !this.onScanVault;
+    scanBtn.disabled =
+      !this.ready || this.isScanningVault || this.isApplyingAutoFixes || !this.onScanVault;
     scanBtn.addEventListener("click", () => {
       void this.runScanVault();
     });
@@ -122,7 +149,7 @@ export class SidebarPanel extends ItemView {
       cls: "mv-sidebar-action-btn mv-autofix-btn",
     });
     autoFixBtn.disabled =
-      this.isScanningVault || this.isApplyingAutoFixes || !this.onApplyAutoFixes;
+      !this.ready || this.isScanningVault || this.isApplyingAutoFixes || !this.onApplyAutoFixes;
     autoFixBtn.addEventListener("click", () => {
       void this.runApplyAutoFixes();
     });
@@ -138,7 +165,8 @@ export class SidebarPanel extends ItemView {
       contentEl.createEl("hr", { cls: "mv-sidebar-divider" });
     }
 
-    this.renderCurrentNoteSection(contentEl);
+    this.currentNote = contentEl.createDiv("mv-current-note");
+    this.renderCurrentNoteSection(this.currentNote);
 
     if (this.vaultScan) {
       contentEl.createEl("hr", { cls: "mv-sidebar-divider" });
@@ -151,7 +179,8 @@ export class SidebarPanel extends ItemView {
     const section = container.createDiv("mv-vault-stats");
     section.createEl("h4", { text: "Vault health", cls: "mv-vault-stats-title" });
 
-    const clean = stats.total - stats.errors - stats.warnings - stats.noSchema;
+    // The same note may have errors and warnings. Each note has at most one report.
+    const clean = stats.total - report.reports.length - stats.noSchema;
     const rows: Array<{ label: string; count: number; cls: string }> = [
       { label: "notes scanned", count: stats.total, cls: "" },
       { label: "with errors", count: stats.errors, cls: "mv-stat-errors" },
@@ -184,6 +213,10 @@ export class SidebarPanel extends ItemView {
     }
 
     container.createEl("p", { text: this.fileName, cls: "mv-sidebar-filename" });
+    if (!this.hasSchema) {
+      container.createEl("p", { text: "No matching schema.", cls: "mv-sidebar-empty" });
+      return;
+    }
 
     const errors = this.results.filter((r) => !r.autoFixed && r.severity === "error");
     const warnings = this.results.filter((r) => !r.autoFixed && r.severity === "warning");
@@ -210,7 +243,7 @@ export class SidebarPanel extends ItemView {
     }
 
     container.createDiv({
-      text: `${errors.length} error(s) · ${warnings.length} warning(s)`,
+      text: issueCounts(errors.length, warnings.length),
       cls: "mv-sidebar-summary",
     });
   }
@@ -238,7 +271,7 @@ export class SidebarPanel extends ItemView {
       .filter((result) => result.severity === "warning").length;
 
     section.createEl("p", {
-      text: `${report.reports.length} notes with issues · ${totalErrors} errors · ${totalWarnings} warnings`,
+      text: `${countLabel(report.reports.length, "note")} with issues · ${issueCounts(totalErrors, totalWarnings)}`,
       cls: "mv-vault-issues-summary",
     });
 
@@ -253,7 +286,7 @@ export class SidebarPanel extends ItemView {
       const summary = details.createEl("summary", { cls: "mv-vault-group-summary" });
       summary.createSpan({ text: group.manifestName, cls: "mv-vault-group-title" });
       summary.createSpan({
-        text: `${group.reports.length} notes · ${group.errors} errors · ${group.warnings} warnings`,
+        text: `${countLabel(group.reports.length, "note")} · ${issueCounts(group.errors, group.warnings)}`,
         cls: "mv-vault-group-meta",
       });
 
@@ -387,6 +420,7 @@ export class SidebarPanel extends ItemView {
   }
 
   async onClose(): Promise<void> {
+    this.currentNote = null;
     this.contentEl.empty();
   }
 
@@ -399,7 +433,6 @@ export class SidebarPanel extends ItemView {
     const progressNotice = new ProgressNotice("Scanning vault");
 
     try {
-      await this.nextPaint();
       await this.onScanVault((progress) => progressNotice.update(progress));
       progressNotice.finish("Vault scan completed.");
     } catch (error) {
@@ -409,12 +442,6 @@ export class SidebarPanel extends ItemView {
       this.isScanningVault = false;
       this.render();
     }
-  }
-
-  private async nextPaint(): Promise<void> {
-    await new Promise<void>((resolve) => {
-      window.requestAnimationFrame(() => resolve());
-    });
   }
 
   private async runApplyAutoFixes(): Promise<void> {

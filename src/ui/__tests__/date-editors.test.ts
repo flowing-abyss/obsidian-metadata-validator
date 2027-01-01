@@ -1,4 +1,4 @@
-import type { App, Modal, TFile } from "obsidian";
+import { Events, type App, type Modal, type TFile } from "obsidian";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ManifestField, ResolvedSchema } from "../../types";
 import { moment } from "../../utils/dates";
@@ -54,7 +54,7 @@ describe.each(["quick", "properties"] as const)("%s date editor", (editor) => {
       edit(fm)
     );
     const app = {
-      metadataCache: { getFileCache: () => ({ frontmatter: fm }), on: vi.fn() },
+      metadataCache: Object.assign(new Events(), { getFileCache: () => ({ frontmatter: fm }) }),
       fileManager: { processFrontMatter: write },
     } as unknown as App;
     const file = { path: "example.md" } as TFile;

@@ -83,6 +83,28 @@ describe("resolveSource", () => {
     expect(result.map((r) => r.value).sort()).toEqual(["Alice", "Bob"]);
   });
 
+  it("matches scalar frontmatter tags and inline tags with either tag spelling", async () => {
+    const app = makeApp([
+      { path: "Notes/A.md", tags: [], fm: { tags: "person" } },
+      { path: "Notes/B.md", tags: ["#person"], fm: {} },
+      { path: "Notes/C.md", tags: [], fm: { tags: "personal" } },
+    ]);
+    for (const source of [{ tag: "person" }, { tag: "#person" }, { query: "#person" }]) {
+      expect((await resolveSource(source, app, null)).map((r) => r.value)).toEqual(["A", "B"]);
+    }
+  });
+
+  it("does not cache a resolution that finished after the vault changed", async () => {
+    const note = { path: "Notes/A.md", tags: ["#person"], fm: {} };
+    const app = makeApp([note]);
+    const source = { query: "#person" };
+    const pending = resolveSource(source, app, null);
+    note.tags = [];
+    bumpSourceRevision();
+    await pending;
+    expect(await resolveSource(source, app, null)).toEqual([]);
+  });
+
   it("filters by tag", async () => {
     const app = makeApp([
       { path: "Notes/A.md", tags: ["#person"], fm: {} },

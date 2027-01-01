@@ -26,7 +26,7 @@ function getCachedFn(code: string, paramNames: string[]): GenericFn {
    * Execution is gated behind an explicit opt-in setting (`enableJsExecution`)
    * which defaults to `false` and shows a security warning in the UI.
    */
-  // eslint-disable-next-line @typescript-eslint/no-implied-eval -- User-authored vault JS is an explicit opt-in plugin feature.
+  // eslint-disable-next-line @typescript-eslint/no-implied-eval -- Approved for explicitly enabled scripts from trusted local schemas only.
   const fn = new Function(...paramNames, code) as GenericFn;
 
   if (fnCache.size >= MAX_CACHE_SIZE) {

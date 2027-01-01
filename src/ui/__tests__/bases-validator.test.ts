@@ -1,4 +1,5 @@
-import { type App, Component, Events, type EventRef, TFile } from "obsidian";
+import { DisplayValidation } from "../display-validation";
+import { type App, Events, TFile } from "obsidian";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PluginSettings } from "../../settings";
 import type { ResolvedSchema, ValidationResult } from "../../types";
@@ -28,8 +29,7 @@ const error: ValidationResult = {
 // ── DOM helpers ──────────────────────────────────────────────
 
 function makeFile(path: string): TFile {
-  const mockVault = {} as any;
-  return TFile.create__(mockVault, path);
+  return TFile.create__({} as never, path);
 }
 
 function makeSchema(): ResolvedSchema {
@@ -80,7 +80,7 @@ function makeContext(
     },
     metadataCache: {
       getFileCache: vi.fn(() => ({ frontmatter: { status: "draft", rating: null } })),
-      on: vi.fn(),
+      on: vi.fn(() => ({})),
       offref: vi.fn(),
     },
   } as unknown as App;
@@ -95,7 +95,7 @@ function makeContext(
 
   const settings = { showBasesErrors: true } as PluginSettings;
 
-  const validator = new BasesValidator(app, resolver, engine, settings);
+  const validator = new BasesValidator(app, new DisplayValidation(app, resolver, engine), settings);
   validators.push(validator);
   validator.attach();
 
@@ -107,17 +107,26 @@ function makeContext(
 describe("BasesValidator", () => {
   beforeEach(() => {
     document.body.innerHTML = "";
-    // obsidian-test-mocks records EventRefs but does not release them on unload.
-    vi.spyOn(Component.prototype, "registerEvent").mockImplementation(function (ref: EventRef) {
-      const event = ref as { e?: Events } | undefined;
-      if (event?.e) this.register(() => event.e?.offref(ref));
-    });
   });
 
   afterEach(() => {
     for (const validator of validators.splice(0)) validator.detach();
     vi.restoreAllMocks();
     vi.useRealTimers();
+  });
+
+  it("does not rescan an existing embedded table on the first keystroke", async () => {
+    vi.useFakeTimers();
+    renderBasesRow("Notes/proj.md", { status: "draft" });
+    const editor = document.body.createDiv("cm-content");
+    const line = editor.createDiv("cm-line");
+    editor.append(document.querySelector(".bases-view")!);
+    const { validator } = makeContext([error]);
+    await vi.runAllTimersAsync();
+    const scan = vi.spyOn(validator, "decorateBases");
+    line.textContent = "First edit";
+    await vi.runAllTimersAsync();
+    expect(scan).not.toHaveBeenCalled();
   });
 
   it("detects a Bases view moved from another window after the initial scan", async () => {
@@ -334,6 +343,24 @@ describe("BasesValidator", () => {
     expect(engine.validate).toHaveBeenCalledTimes(1);
   });
 
+  it("discards validation that started before the schema was refreshed", async () => {
+    vi.useFakeTimers();
+    renderBasesRow("Notes/proj.md", { status: "Active" });
+    const { validator, engine } = makeContext([]);
+    let finish!: (value: ValidationResult[]) => void;
+    vi.mocked(engine.validate).mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = resolve;
+      })
+    );
+    const pending = validator.decorateBases();
+    validator.refresh();
+    await vi.advanceTimersByTimeAsync(60);
+    finish([error]);
+    await pending;
+    expect(document.querySelector(".mv-bases-error")).toBeNull();
+  });
+
   it("re-validates after cache is cleared for a file", async () => {
     const results: ValidationResult[] = [];
     renderBasesRow("Notes/proj.md", { status: "Active" });
@@ -392,7 +419,20 @@ describe("BasesValidator", () => {
     expect(document.getElementById("mv-validator-tooltip")).not.toBeNull();
   });
 
-  it("redecorates only rows for the file reported by metadataCache.changed", async () => {
+  it("closes a tooltip when a virtualized row disappears without mouseleave", async () => {
+    renderBasesRow("Notes/proj.md", { status: "draft" });
+    const { validator } = makeContext([error]);
+    await validator.decorateBases();
+    const cell = document.querySelector<HTMLElement>("[data-property='note.status']")!;
+    cell.dispatchEvent(new MouseEvent("mouseenter"));
+    await vi.dynamicImportSettled();
+    expect(document.getElementById("mv-validator-tooltip")?.textContent).toContain(error.message);
+    cell.closest(".bases-tr")!.remove();
+    await Promise.resolve();
+    expect(document.getElementById("mv-validator-tooltip")).toBeNull();
+  });
+
+  it("redecorates only rows for the file scheduled by the plugin", async () => {
     vi.useFakeTimers();
     const fileA = makeFile("Notes/a.md");
     const fileB = makeFile("Notes/b.md");
@@ -409,7 +449,6 @@ describe("BasesValidator", () => {
       </tbody></table></div>
     `;
 
-    let changed: ((file: TFile) => void) | null = null;
     const app = {
       workspace: makeWorkspace(),
       vault: {
@@ -417,11 +456,6 @@ describe("BasesValidator", () => {
       },
       metadataCache: {
         getFileCache: () => ({ frontmatter: { status: "draft" } }),
-        on: vi.fn((_event: string, callback: (file: TFile) => void) => {
-          changed = callback;
-          return {};
-        }),
-        offref: vi.fn(),
       },
     } as unknown as App;
     const resolver = {
@@ -430,7 +464,7 @@ describe("BasesValidator", () => {
     const engine = {
       validate: vi.fn().mockResolvedValue([]),
     } as unknown as ValidationEngine;
-    const validator = new BasesValidator(app, resolver, engine, {
+    const validator = new BasesValidator(app, new DisplayValidation(app, resolver, engine), {
       showBasesErrors: true,
     } as PluginSettings);
 
@@ -441,8 +475,7 @@ describe("BasesValidator", () => {
       vi.mocked(engine.validate).mockClear();
 
       validator.invalidate(fileA.path);
-      if (!changed) throw new Error("metadataCache.changed callback was not registered");
-      changed(fileA);
+      validator.scheduleFile(fileA.path);
       await vi.runAllTimersAsync();
 
       expect(engine.validate).toHaveBeenCalledOnce();
@@ -488,7 +521,7 @@ describe("BasesValidator", () => {
     const engine = {
       validate: vi.fn().mockResolvedValue([]),
     } as unknown as ValidationEngine;
-    const validator = new BasesValidator(app, resolver, engine, {
+    const validator = new BasesValidator(app, new DisplayValidation(app, resolver, engine), {
       showBasesErrors: true,
     } as PluginSettings);
 
@@ -503,7 +536,7 @@ describe("BasesValidator", () => {
       await Promise.resolve();
       await vi.runAllTimersAsync();
 
-      expect(resolver.resolveForNote).toHaveBeenCalledOnce();
+      expect(resolver.resolveForNote).not.toHaveBeenCalled();
       expect(app.vault.getAbstractFileByPath).toHaveBeenLastCalledWith(fileA.path);
     } finally {
       validator.detach();
@@ -553,13 +586,13 @@ describe("BasesValidator", () => {
     expect(cell?.classList.contains("mv-bases-error")).toBe(false);
   });
 
-  it("attaches only one observer and metadata listener across repeated attach calls", () => {
+  it("attaches one observer and leaves metadata events to the plugin", () => {
     const observe = vi.spyOn(MutationObserver.prototype, "observe");
     const disconnect = vi.spyOn(MutationObserver.prototype, "disconnect");
     const { validator, app } = makeContext();
     validator.attach();
     validator.attach();
-    expect(app.metadataCache.on).toHaveBeenCalledOnce();
+    expect(app.metadataCache.on).not.toHaveBeenCalled();
     expect(observe).toHaveBeenCalledOnce();
     validator.detach();
     expect(disconnect).toHaveBeenCalledOnce();

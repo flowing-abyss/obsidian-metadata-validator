@@ -1,5 +1,20 @@
 import { parseYaml as obsidianParseYaml } from "obsidian";
-import type { ManifestData } from "../types";
+import type { FieldOption, ManifestData } from "../types";
+
+// YAML allows bare values alongside the full option objects. Normalize once
+// so the validator, picker and schema editor all see the same strings.
+function staticOptions(raw: readonly unknown[]): FieldOption[] | undefined {
+  const options: FieldOption[] = [];
+  for (const item of raw) {
+    const option =
+      typeof item === "object" && item !== null && "value" in item ? item : { value: item };
+    const value = option.value;
+    if (typeof value !== "string" && typeof value !== "number" && typeof value !== "boolean")
+      return undefined;
+    options.push({ ...option, value: String(value) });
+  }
+  return options;
+}
 
 /**
  * Parse raw markdown file content into ManifestData.
@@ -19,15 +34,21 @@ export function parseManifest(fileContent: string): ManifestData {
   const yaml = match[1].trim();
   if (!yaml) return {};
 
+  let data: ManifestData;
   try {
-    const result = obsidianParseYaml(yaml) as ManifestData | null;
-    return result ?? {};
+    data = (obsidianParseYaml(yaml) as ManifestData | null) ?? {};
   } catch (error) {
-    const data = parseMinimal(yaml) as ManifestData;
+    data = parseMinimal(yaml) as ManifestData;
     delete data.rules;
     data.parseError = error instanceof Error ? error.message : String(error);
-    return data;
   }
+  for (const [key, field] of Object.entries(data.fields ?? {})) {
+    if (!Array.isArray(field?.options)) continue;
+    field.options = staticOptions(field.options);
+    if (!field.options)
+      data.parseError ??= `Invalid options for "${key}". Each option needs a value.`;
+  }
+  return data;
 }
 
 // ---------------------------------------------------------------------------

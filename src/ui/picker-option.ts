@@ -14,7 +14,7 @@ export function renderPickerOptionContent(
   if (compact) {
     setTooltip(
       item,
-      [option.label ?? option.value, description, "Click to remove"].filter(Boolean).join("\n")
+      [`Remove ${option.label ?? option.value}`, description].filter(Boolean).join("\n")
     );
   } else {
     if (description) copy.createSpan({ text: description, cls: "mv-option-help" });

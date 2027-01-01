@@ -2,30 +2,29 @@ import { defineConfig } from "vitest/config";
 
 export default defineConfig({
   test: {
-    // The dev vault symlinks its plugin folder back to the repo root; never follow it
-    exclude: ["**/node_modules/**", "**/dist/**", "dev-vault-manifests/**", "test-vault/**"],
+    // The development vault symlinks its plugin folder back to the repo root.
+    include: ["src/**/*.test.ts"],
     globals: true,
     environment: "jsdom",
-    alias: {
-      obsidian: "obsidian-test-mocks/obsidian",
-    },
-    setupFiles: ["obsidian-test-mocks/setup"],
+    alias: { obsidian: "obsidian-test-mocks/obsidian" },
+    setupFiles: ["obsidian-test-mocks/vitest-setup"],
     coverage: {
       provider: "v8",
-      reporter: ["text", "lcov"],
-      exclude: [
-        "src/ui/**", // UI layer — manual testing only
-        "src/main.ts", // lifecycle wiring — manual testing only
-        "src/settings.ts",
-        "**/*.test.ts",
-        "**/__tests__/**",
-        "**/__mocks__/**",
-      ],
+      reporter: ["text", "lcov", "json-summary"],
+      include: ["src/**/*.ts"],
+      exclude: ["**/__tests__/**", "src/types.ts"],
       thresholds: {
-        lines: 95,
-        branches: 85,
-        functions: 95,
-        statements: 95,
+        lines: 70,
+        branches: 65,
+        functions: 60,
+        statements: 69,
+        // Keep the original core thresholds while reporting the UI and lifecycle too.
+        "src/{commands,manifest,rules,schema,utils,validation}/**/*.ts": {
+          lines: 95,
+          branches: 85,
+          functions: 95,
+          statements: 95,
+        },
       },
     },
   },

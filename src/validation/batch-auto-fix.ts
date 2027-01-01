@@ -36,6 +36,7 @@ interface BatchAutoFixDependencies {
   resolver: Pick<SchemaResolver, "resolveForNote">;
   engine: Pick<ValidationEngine, "validate">;
   onFileProcessed?: (result: BatchAutoFixFileResult) => void;
+  isActive?: () => boolean;
   selfWrites?: Pick<SelfWrites, "mark">;
   /** Awaited after each note so the caller can update a progress bar and yield to the UI */
   onProgress?: (progress: { processed: number; total: number }) => void | Promise<void>;
@@ -65,13 +66,26 @@ export async function applyVaultAutoFixes(
   let processed = 0;
 
   for (const originalFile of files) {
+    if (deps.isActive?.() === false) break;
     const previousPath = originalFile.path;
 
     try {
       let file = originalFile;
-      const frontmatter = sanitizeFrontmatter(
-        deps.app.metadataCache.getFileCache(file)?.frontmatter
-      );
+      const cache = deps.app.metadataCache.getFileCache(file);
+      if (!cache) {
+        summary.warnings++;
+        deps.onFileProcessed?.({
+          previousPath,
+          filePath: file.path,
+          status: "warning",
+          autoFixed: 0,
+          errors: 0,
+          warnings: 1,
+          moved: false,
+        });
+        continue;
+      }
+      const frontmatter = sanitizeFrontmatter(cache.frontmatter);
       let schema = deps.resolver.resolveForNote(file, frontmatter);
 
       if (!schema) {
@@ -107,15 +121,9 @@ export async function applyVaultAutoFixes(
 
       // Snapshot before the engine mutates in place; only the diff is written
       const before: Record<string, unknown> = { ...frontmatter };
+      const validatedPath = file.path;
       const results = await deps.engine.validate(file, frontmatter, schema);
-      const autoFixed = results.filter((result) => result.autoFixed).length;
-      const errors = results.filter(
-        (result) => !result.autoFixed && result.severity === "error"
-      ).length;
-      const warnings = results.filter(
-        (result) => !result.autoFixed && result.severity === "warning"
-      ).length;
-
+      if (deps.isActive?.() === false) break;
       const written = await persistEngineChanges({
         app: deps.app,
         file,
@@ -124,8 +132,22 @@ export async function applyVaultAutoFixes(
         before,
         after: frontmatter,
         selfWrites: deps.selfWrites,
+        isCurrent: () =>
+          deps.isActive?.() !== false &&
+          file.path === validatedPath &&
+          JSON.stringify(
+            sanitizeFrontmatter(deps.app.metadataCache.getFileCache(file)?.frontmatter)
+          ) === JSON.stringify(before),
       });
-      if (autoFixed > 0) summary.autoFixed += autoFixed;
+      const autoFixed = written ? results.filter((result) => result.autoFixed).length : 0;
+      const errors = results.filter(
+        (result) => !result.autoFixed && result.severity === "error"
+      ).length;
+      const warnings = results.filter(
+        (result) => !result.autoFixed && result.severity === "warning"
+      ).length;
+
+      summary.autoFixed += autoFixed;
 
       if (moved || written) summary.changed++;
       summary.errors += errors;

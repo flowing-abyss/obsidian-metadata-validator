@@ -2,6 +2,44 @@ import { describe, expect, it } from "vitest";
 import { parseManifest } from "../parser";
 
 describe("parseManifest", () => {
+  it("warns about malformed options instead of creating a misleading allow list", () => {
+    const result = parseManifest(`---
+fields:
+  mood:
+    type: select
+    options: [calm, { value: null, label: None }]
+---`);
+    expect(result.parseError).toContain("mood");
+    expect(result.fields?.mood?.options).toBeUndefined();
+  });
+
+  it("normalizes short options and preserves labels and descriptions", () => {
+    const data = parseManifest(`---
+fields:
+  mood:
+    type: multiselect
+    options:
+      - calm
+      - focused
+      - value: tired
+        label: Tired
+        description: Low energy
+  score:
+    type: select
+    options: [0, false, { value: 2, label: Two }]
+---`);
+    expect(data.fields?.mood?.options).toEqual([
+      { value: "calm" },
+      { value: "focused" },
+      { value: "tired", label: "Tired", description: "Low energy" },
+    ]);
+    expect(data.fields?.score?.options).toEqual([
+      { value: "0" },
+      { value: "false" },
+      { value: "2", label: "Two" },
+    ]);
+  });
+
   it("parses valid frontmatter into ManifestData", () => {
     const raw = `---
 name: book

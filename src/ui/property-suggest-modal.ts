@@ -10,6 +10,7 @@ import { KeyboardPropertyDraft } from "./keyboard-property-draft";
 import { KeyboardDatePicker, dateSuggestions } from "./keyboard-date-picker";
 import { sectionSuggestions, matchKeyboardSuggestions } from "./keyboard-property-sections";
 import { renderKeyboardProperty } from "./keyboard-property-renderer";
+import { labelBy } from "./control-label";
 
 /** Every property and value editor lives in the same native prompt and scope. */
 export class PropertySuggestModal extends FuzzySuggestModal<KeyboardPropertyItem> {
@@ -40,11 +41,12 @@ export class PropertySuggestModal extends FuzzySuggestModal<KeyboardPropertyItem
     (this.inputEl.closest(".prompt-input-container") ?? this.inputEl).before(this.navigation);
     const back = this.navigation.createEl("button", {
       cls: "clickable-icon",
-      attr: { type: "button", "aria-label": "Back to properties", title: "Back (esc)" },
+      attr: { type: "button", "aria-label": "Back to properties" },
     });
     setIcon(back, "arrow-left");
     back.addEventListener("click", () => void this.back());
     this.title = this.navigation.createSpan("mv-property-editor-title");
+    labelBy(this.inputEl, this.title);
     this.calendar = new KeyboardDatePicker(this.modalEl, (value) => {
       this.inputEl.value = value;
       void this.finish();
@@ -309,7 +311,7 @@ export class PropertySuggestModal extends FuzzySuggestModal<KeyboardPropertyItem
     this.failure = "";
     this.navigation.addClass("mv-hidden");
     this.setPlaceholder(`Properties: ${this.file.basename}`);
-    this.inputEl.setAttribute("aria-label", `Search properties of ${this.file.basename}`);
+    this.title.textContent = `Search properties of ${this.file.basename}`;
     this.emptyStateText = "No matching properties.";
     this.setInstructions([
       { command: "↑↓", purpose: "to navigate" },
@@ -330,7 +332,6 @@ export class PropertySuggestModal extends FuzzySuggestModal<KeyboardPropertyItem
     this.navigation.removeClass("mv-hidden");
     if (this.fixedEditing) {
       this.setPlaceholder("Fixed property");
-      this.inputEl.setAttribute("aria-label", property.label);
       this.setInstructions([{ command: "esc", purpose: "back to properties" }]);
       this.refresh("");
       return;
@@ -344,7 +345,6 @@ export class PropertySuggestModal extends FuzzySuggestModal<KeyboardPropertyItem
           ? "Add or find a value…"
           : "Search values…"
     );
-    this.inputEl.setAttribute("aria-label", property.label);
     this.emptyStateText = this.dateEditing
       ? `Enter a date as ${this.dateFormat}, or search for today or tomorrow.`
       : draft.freeList

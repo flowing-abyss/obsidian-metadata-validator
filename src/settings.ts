@@ -193,7 +193,8 @@ export class MetadataValidatorSettingTab extends PluginSettingTab {
           this.toggle(
             "showInlineErrors",
             "Show inline validation icons",
-            "Inject picker and validator icons into the properties panel."
+            "Inject picker and validator icons into the properties panel.",
+            () => this.plugin.decorator.decorateNow()
           ),
           this.toggle("showSidebarPanel", "Show sidebar panel"),
           this.toggle(
@@ -214,10 +215,7 @@ export class MetadataValidatorSettingTab extends PluginSettingTab {
             "showBasesErrors",
             "Show validation errors in Bases",
             "Highlight invalid cells with a subtle border and hover tooltip.",
-            (v) =>
-              (
-                this.plugin as unknown as { toggleBasesValidator?: (v: boolean) => void }
-              ).toggleBasesValidator?.(v)
+            (v) => this.plugin.toggleBasesValidator(v)
           ),
         ],
       },
@@ -227,7 +225,8 @@ export class MetadataValidatorSettingTab extends PluginSettingTab {
           this.toggle(
             "enableJsExecution",
             "Allow JavaScript execution",
-            "Enables custom JavaScript sources and validators in schemas. Warning: this executes JavaScript code written in your schema files. Only enable if you trust the code in your vault."
+            "Enables custom JavaScript sources and validators in schemas. Warning: this executes JavaScript code written in your schema files. Only enable if you trust the code in your vault.",
+            () => this.plugin.refreshValidation()
           ),
         ],
       },
