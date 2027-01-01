@@ -80,6 +80,18 @@ afterEach(() => {
 });
 
 describe("live validation in an open note", () => {
+  it("finishes a vault scan when Obsidian stops sending animation frames", async () => {
+    const { plugin } = await setup();
+    vi.spyOn(window, "requestAnimationFrame").mockReturnValue(42);
+    const complete = vi.fn();
+    const scan = plugin["scanVaultForSidebar"]().then(complete);
+    await vi.advanceTimersByTimeAsync(250);
+    expect(complete).toHaveBeenCalledWith(
+      expect.objectContaining({ stats: expect.objectContaining({ total: 2 }) })
+    );
+    await scan;
+  });
+
   it.each([true, false])(
     "updates properties, badges and the panel together with save %s",
     async (enableOnSave) => {

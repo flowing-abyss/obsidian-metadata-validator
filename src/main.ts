@@ -850,8 +850,20 @@ export default class MetadataValidatorPlugin extends Plugin {
   private async yieldScanProgressUi(force = false): Promise<void> {
     const now = performance.now();
     if (!force && now - this.lastUiYield < 32) return;
+    // Hidden windows can stop receiving animation frames even after we request one.
     await new Promise<void>((resolve) => {
-      window.requestAnimationFrame(() => resolve());
+      const win = activeDocument.defaultView ?? window;
+      const timer = window.setTimeout(
+        () => {
+          win.cancelAnimationFrame(frame);
+          resolve();
+        },
+        activeDocument.hidden ? 0 : 50
+      );
+      const frame = win.requestAnimationFrame(() => {
+        window.clearTimeout(timer);
+        resolve();
+      });
     });
     this.lastUiYield = performance.now();
   }

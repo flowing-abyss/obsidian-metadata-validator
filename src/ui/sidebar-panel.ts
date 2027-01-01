@@ -407,7 +407,6 @@ export class SidebarPanel extends ItemView {
     const progressNotice = new ProgressNotice("Scanning vault");
 
     try {
-      await this.nextPaint();
       await this.onScanVault((progress) => progressNotice.update(progress));
       progressNotice.finish("Vault scan completed.");
     } catch (error) {
@@ -417,12 +416,6 @@ export class SidebarPanel extends ItemView {
       this.isScanningVault = false;
       this.render();
     }
-  }
-
-  private async nextPaint(): Promise<void> {
-    await new Promise<void>((resolve) => {
-      window.requestAnimationFrame(() => resolve());
-    });
   }
 
   private async runApplyAutoFixes(): Promise<void> {

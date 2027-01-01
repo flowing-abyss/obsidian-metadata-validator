@@ -15,8 +15,9 @@ export interface PersistEngineChangesInput {
   after: Record<string, unknown>;
   /** Caps rule-triggered writes per note so conflicting rules cannot ping-pong forever */
   writeBudget?: Pick<WriteBudget, "allow">;
-  /** Marks the write so the resulting "changed" event is not treated as a user edit */
+  /** Recheck the file and plugin lifecycle inside the atomic edit. */
   isCurrent?: () => boolean;
+  /** Marks the write so the resulting "changed" event is not treated as a user edit */
   selfWrites?: Pick<SelfWrites, "mark">;
 }
 
@@ -63,15 +64,17 @@ export async function persistEngineChanges(input: PersistEngineChangesInput): Pr
     return false;
   }
 
-  // Abort the transaction if a property we would overwrite was edited while
-  // validation was running. Throwing inside processFrontMatter cancels its write.
+  // Rules can read any property, including one that was previously absent.
+  // Simple field fixes can still merge unrelated edits from other plugins.
   const conflict = new Error("Properties changed during validation");
   try {
     await app.fileManager.processFrontMatter(file, (latestFm) => {
       const latest = latestFm as Record<string, unknown>;
       if (
         input.isCurrent?.() === false ||
-        Object.keys(changes).some((key) => !sameValue(latest[key], before[key]))
+        (rulesChanged
+          ? !sameValue(latest, before)
+          : Object.keys(changes).some((key) => !sameValue(latest[key], before[key])))
       ) {
         throw conflict;
       }
